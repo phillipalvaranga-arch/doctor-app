@@ -1,5 +1,5 @@
 const C = 'mydoctor-v4';
-const V = '?v=4';
+const V = '?v=4b';
 const F = [
   './',
   'index.html',

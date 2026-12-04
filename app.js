@@ -303,7 +303,7 @@
   }
   function cleanProviderQuery(raw) {
     return String(raw || "")
-      .replace(/\b(doctors?|dr|md|do|np|pa|dds|dmd|dpm)\.?\b/gi, " ")
+      .replace(/\b(doctors?|dr|md|do|np|pa|dds|dmd|dpm)\b\.?/gi, " ")
       .replace(/&/g, " ")
       .replace(/[^\w\s.'-]/g, " ")
       .replace(/\s+/g, " ")
