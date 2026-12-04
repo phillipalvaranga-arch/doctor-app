@@ -71,6 +71,19 @@
   let view = "doctors";
   let deferredInstall = null;
   let lastNotified = {}; // medId|date|time -> true this session
+  const APP_VERSION = "v4";
+  const SW_NAME = "mydoctor-v4";
+  let doctorQuery = "";
+  let doctorScope = "tx"; // "tx" or "us"
+  let registryResults = [];
+  let registryStatus = "idle"; // idle | loading | ok | empty | error
+  let registryMessage = "";
+  let registryFor = "";
+  let registryTimer = null;
+  let registryAbort = null;
+  let copyFlash = "";
+  let copyFlashTimer = null;
+  let swReg = null;
 
   function uid() {
     return (crypto.randomUUID && crypto.randomUUID()) ||
@@ -259,6 +272,500 @@
     ];
   }
 
+
+  /* ---------- doctor / office name search ---------- */
+  function titleCaseWords(s) {
+    return String(s || "").toLowerCase().replace(/(^|[\s/&.'-])([a-z])/g, (m, a, b) => a + b.toUpperCase());
+  }
+  function formatPersonName(name) {
+    if (!name) return "";
+    if (typeof name === "string") {
+      const raw = name.trim();
+      if (raw.includes(",")) {
+        const [last, rest] = raw.split(",").map((x) => x.trim());
+        return titleCaseWords((rest + " " + last).trim());
+      }
+      return titleCaseWords(raw);
+    }
+    const mid = name.middle ? String(name.middle).trim() : "";
+    const midInit = mid ? (mid.length === 1 ? mid + "." : mid) : "";
+    const parts = [name.first, midInit, name.last].filter(Boolean);
+    let s = titleCaseWords(parts.join(" ").replace(/\s+/g, " "));
+    if (name.credential) s += ", " + String(name.credential).replace(/\./g, "").toUpperCase();
+    return s;
+  }
+  function formatPracticeAddress(addr) {
+    if (!addr) return "";
+    if (typeof addr === "string") return addr.trim();
+    if (addr.full) return String(addr.full).trim();
+    const bits = [addr.line1, addr.line2, addr.city, [addr.state, addr.zip].filter(Boolean).join(" ")].filter(Boolean);
+    return bits.join(", ");
+  }
+  function cleanProviderQuery(raw) {
+    return String(raw || "")
+      .replace(/\b(doctors?|dr|md|do|np|pa|dds|dmd|dpm)\.?\b/gi, " ")
+      .replace(/&/g, " ")
+      .replace(/[^\w\s.'-]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  function searchNeedles(q) {
+    return String(q || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  }
+  function haystackOf(...parts) {
+    return parts.filter(Boolean).join(" ").toLowerCase();
+  }
+  function matchesNeedles(hay, needles) {
+    if (!needles.length) return true;
+    return needles.every((w) => hay.includes(w));
+  }
+  function doctorMatchesQuery(d, needles) {
+    return matchesNeedles(haystackOf(d.name, d.office, d.specialty, d.phone, d.address, d.notes, d.npi), needles);
+  }
+  function hospitalMatchesQuery(h, needles) {
+    return matchesNeedles(haystackOf(h.name, h.address, h.phone), needles);
+  }
+  function alreadySavedDoctor(rec) {
+    return state.doctors.find((d) => {
+      if (rec.npi && d.npi && String(d.npi) === String(rec.npi)) return true;
+      const a = (d.name || "").trim().toLowerCase();
+      const b = (rec.name || "").trim().toLowerCase();
+      if (!a || a !== b) return false;
+      if (rec.phone && d.phone && digitsOnly(d.phone) === digitsOnly(rec.phone)) return true;
+      if (rec.address && d.address && d.address.trim().toLowerCase() === rec.address.trim().toLowerCase()) return true;
+      if (!rec.phone && !rec.address && !d.phone && !d.address) return true;
+      return false;
+    });
+  }
+  function digitsOnly(s) { return String(s || "").replace(/\D/g, ""); }
+
+  function mapsHref(query, address) {
+    const q = [query, address || (LOC)].filter(Boolean).join(" ");
+    return "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(q);
+  }
+  function googleHref(query) {
+    return "https://www.google.com/search?q=" + encodeURIComponent(query + " Frisco TX doctor Texas Medicaid");
+  }
+  function healthgradesHref(query) {
+    return "https://www.healthgrades.com/usearch?what=" + encodeURIComponent(query) + "&where=" + encodeURIComponent(LOC);
+  }
+  function npiWebHref(query, scope) {
+    const params = new URLSearchParams();
+    const cleaned = cleanProviderQuery(query) || query;
+    params.set("organizationName", cleaned);
+    if (scope !== "us") {
+      params.set("city", "Frisco");
+      params.set("state", "TX");
+      params.set("postalCode", ZIP);
+    }
+    return "https://npiregistry.cms.hhs.gov/search?" + params.toString();
+  }
+
+  function specialtyFromRecord(licenses, fallback) {
+    if (Array.isArray(licenses) && licenses.length) {
+      const primary = licenses.find((x) => x && x.is_primary_taxonomy === "Y") || licenses[0];
+      const t = primary && primary.taxonomy;
+      if (t && t.classification) {
+        return t.specialization ? (t.classification + " — " + t.specialization) : t.classification;
+      }
+    }
+    return fallback || "";
+  }
+
+  function parseClinicalTables(data, kind) {
+    if (!Array.isArray(data) || data.length < 2) return [];
+    const codes = data[1] || [];
+    const extra = data[2] || {};
+    const display = data[3] || [];
+    const out = [];
+    for (let i = 0; i < codes.length; i++) {
+      const nameObj = Array.isArray(extra.name) ? extra.name[i] : null;
+      const addr = Array.isArray(extra.addr_practice) ? extra.addr_practice[i] : null;
+      const npi = (extra.NPI && extra.NPI[i]) || codes[i] || "";
+      const ptype = (extra.provider_type && extra.provider_type[i]) || (display[i] && display[i][2]) || "";
+      const displayName = kind === "office"
+        ? titleCaseWords((nameObj && nameObj.full) || (display[i] && display[i][1]) || "")
+        : formatPersonName(nameObj || (display[i] && display[i][1]) || "");
+      if (!displayName) continue;
+      const address = formatPracticeAddress(addr) || (display[i] && display[i][3]) || "";
+      const phone = (addr && addr.phone) || (display[i] && display[i][4]) || "";
+      const specialty = specialtyFromRecord(extra.licenses && extra.licenses[i], ptype);
+      out.push({
+        npi: String(npi || ""),
+        kind,
+        name: displayName,
+        office: kind === "office" ? displayName : "",
+        specialty: specialty || "",
+        address: address || "",
+        phone: phone || "",
+        city: (addr && addr.city) || "",
+        state: (addr && addr.state) || "",
+        zip: (addr && (addr.zip || "")).toString().slice(0, 5)
+      });
+    }
+    return out;
+  }
+
+  function nearFriscoScore(r) {
+    const addr = haystackOf(r.address, r.city, r.zip, r.state);
+    let s = 0;
+    if (/\bfrisco\b/.test(addr) || /\b75034\b/.test(addr)) s += 100;
+    if (/\b(75033|75035|75036|75024|75023)\b/.test(addr)) s += 80;
+    if (r.state === "TX" || /\btx\b/.test(addr)) s += 20;
+    const q = cleanProviderQuery(doctorQuery).toLowerCase();
+    const nm = (r.name || "").toLowerCase();
+    if (q && nm.includes(q)) s += 15;
+    return s;
+  }
+
+  function mergeRegistry(list) {
+    const seen = new Set();
+    const out = [];
+    for (const r of list) {
+      const key = r.npi || (r.name + "|" + r.address);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(r);
+    }
+    out.sort((a, b) => nearFriscoScore(b) - nearFriscoScore(a) || a.name.localeCompare(b.name));
+    out.forEach((r, i) => { r.key = r.npi || ("row-" + i + "-" + r.name); });
+    return out;
+  }
+
+  async function fetchOneRegistry(kind, terms, scope, signal) {
+    const params = new URLSearchParams({
+      terms,
+      count: "10",
+      df: "NPI,name.full,provider_type,addr_practice.full,addr_practice.phone",
+      ef: "NPI,name,provider_type,addr_practice,licenses"
+    });
+    if (scope === "tx") params.set("q", "addr_practice.state:TX");
+    const path = kind === "office" ? "npi_org" : "npi_idv";
+    const url = "https://clinicaltables.nlm.nih.gov/api/" + path + "/v3/search?" + params.toString();
+    const res = await fetch(url, { signal, headers: { Accept: "application/json" } });
+    if (!res.ok) throw new Error("The provider registry returned " + res.status + ".");
+    return parseClinicalTables(await res.json(), kind);
+  }
+
+  async function runRegistrySearch(rawQuery, scope) {
+    const terms = cleanProviderQuery(rawQuery) || String(rawQuery || "").trim();
+    if (!terms) {
+      registryResults = [];
+      registryStatus = "idle";
+      registryMessage = "";
+      registryFor = "";
+      return;
+    }
+    if (registryAbort) {
+      try { registryAbort.abort(); } catch (_) {}
+    }
+    const ac = new AbortController();
+    registryAbort = ac;
+    const t = setTimeout(() => ac.abort(), 12000);
+    registryStatus = "loading";
+    registryMessage = "Searching the official U.S. provider registry…";
+    registryFor = rawQuery;
+    registryResults = [];
+    paintDoctorSearchPanels();
+    try {
+      const settled = await Promise.allSettled([
+        fetchOneRegistry("doctor", terms, scope, ac.signal),
+        fetchOneRegistry("office", terms, scope, ac.signal)
+      ]);
+      if (ac.signal.aborted) return;
+      const rows = [];
+      let failures = 0;
+      for (const s of settled) {
+        if (s.status === "fulfilled") rows.push(...s.value);
+        else failures += 1;
+      }
+      const merged = mergeRegistry(rows);
+      registryResults = merged;
+      registryFor = rawQuery;
+      if (merged.length) {
+        registryStatus = "ok";
+        registryMessage = "";
+      } else if (failures === 2) {
+        registryStatus = "error";
+        registryMessage = "The official U.S. provider registry could not be reached right now. Use the search buttons below, or try again in a moment.";
+      } else {
+        registryStatus = "empty";
+        const where = scope === "tx" ? "in Texas" : "in the U.S.";
+        registryMessage = "The official U.S. provider registry did not return a match for that name " + where + ". Try the search buttons below, or check the spelling.";
+      }
+    } catch (err) {
+      if (ac.signal.aborted) return;
+      registryResults = [];
+      registryStatus = "error";
+      registryMessage = "The official U.S. provider registry could not be reached right now. Use the search buttons below, or try again in a moment.";
+    } finally {
+      clearTimeout(t);
+      if (registryAbort === ac) registryAbort = null;
+      paintDoctorSearchPanels();
+    }
+  }
+
+  function scheduleRegistrySearch() {
+    clearTimeout(registryTimer);
+    const q = doctorQuery.trim();
+    if (q.length < 2) {
+      registryResults = [];
+      registryStatus = "idle";
+      registryMessage = "";
+      registryFor = "";
+      paintDoctorSearchPanels();
+      return;
+    }
+    registryTimer = setTimeout(() => { runRegistrySearch(doctorQuery, doctorScope); }, 450);
+  }
+
+  function onDoctorSearchInput() {
+    doctorQuery = $("docSearch") ? $("docSearch").value : doctorQuery;
+    copyFlash = "";
+    paintDoctorSearchPanels();
+    scheduleRegistrySearch();
+  }
+  function onDoctorSearchSubmit(e) {
+    e.preventDefault();
+    doctorQuery = $("docSearch") ? $("docSearch").value : doctorQuery;
+    clearTimeout(registryTimer);
+    runRegistrySearch(doctorQuery, doctorScope);
+  }
+  function onDoctorSearchClear() {
+    doctorQuery = "";
+    registryResults = [];
+    registryStatus = "idle";
+    registryMessage = "";
+    registryFor = "";
+    copyFlash = "";
+    clearTimeout(registryTimer);
+    if (registryAbort) { try { registryAbort.abort(); } catch (_) {} }
+    if ($("docSearch")) $("docSearch").value = "";
+    paintDoctorSearchPanels();
+    $("docSearch")?.focus();
+  }
+
+  function renderSavedDoctorCard(d) {
+    return `
+      <article class="doctor-card item" data-edit-doc="${esc(d.id)}">
+        <div class="head"><div>
+          <h3>${esc(d.name)}</h3>
+          ${d.office ? `<div class="hint" style="margin:0">${esc(d.office)}</div>` : ""}
+          <div class="hint" style="margin:0">${esc(d.specialty || "")}</div>
+          ${d.phone ? `<div><a href="${telHref(d.phone)}">${esc(d.phone)}</a></div>` : ""}
+          ${d.address ? `<div>${esc(d.address)}</div>` : ""}
+          ${d.notes ? `<p style="margin:8px 0 0">${esc(d.notes)}</p>` : ""}
+        </div>
+        <div class="row">
+          <button type="button" data-edit-doc="${esc(d.id)}">Edit</button>
+          <button type="button" class="danger" data-del-doc="${esc(d.id)}">Remove</button>
+        </div></div>
+      </article>`;
+  }
+  function renderHospitalCard(h) {
+    return `
+      <article class="hospital">
+        <h3>${esc(h.name)}</h3>
+        <div>${esc(h.address)}</div>
+        <div><a href="${telHref(h.phone)}">${esc(h.phone)}</a></div>
+        <p><a href="${esc(h.url)}" target="_blank" rel="noopener">Official website</a></p>
+      </article>`;
+  }
+  function actionRow(name, address, opts) {
+    const maps = mapsHref(name, address);
+    const saveAttr = opts && opts.saveKey ? `data-save-reg="${esc(opts.saveKey)}"` : "";
+    const saveHosp = opts && opts.saveHosp ? `data-save-hosp="${esc(opts.saveHosp)}"` : "";
+    const already = opts && opts.already;
+    const saveBtn = already
+      ? `<button type="button" disabled>Already in My Doctors</button>`
+      : saveAttr
+        ? `<button type="button" class="primary" ${saveAttr}>Save to My Doctors</button>`
+        : saveHosp
+          ? `<button type="button" class="primary" ${saveHosp}>Save to My Doctors</button>`
+          : "";
+    return `<div class="actions">
+      ${saveBtn}
+      <a class="btn" href="${esc(maps)}" target="_blank" rel="noopener">Google Maps</a>
+      <button type="button" data-copy-name="${esc(name)}">Copy name for TMHP Medicaid check</button>
+    </div>`;
+  }
+
+  function paintDoctorSearchPanels() {
+    if (view !== "doctors") return;
+    const input = $("docSearch");
+    if (input && input !== document.activeElement) input.value = doctorQuery;
+    else if (input && !input.value && doctorQuery) input.value = doctorQuery;
+
+    document.querySelectorAll("[data-doc-scope]").forEach((b) => {
+      const on = b.getAttribute("data-doc-scope") === doctorScope;
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+
+    const q = doctorQuery.trim();
+    const needles = searchNeedles(q);
+    const localBox = $("docLocalResults");
+    const regBox = $("docRegistryResults");
+    const webBox = $("docWebLinks");
+    const myBox = $("myDoctors");
+    const hospBox = $("hospitalList");
+    const myHead = $("myDoctorsHeading");
+    const hospHead = $("hospitalHeading");
+    const hospHint = $("hospitalHint");
+
+    const savedMatches = needles.length ? state.doctors.filter((d) => doctorMatchesQuery(d, needles)) : [];
+    const hospMatches = needles.length ? HOSPITALS.filter((h) => hospitalMatchesQuery(h, needles)) : [];
+
+    if (localBox) {
+      if (!q) {
+        localBox.innerHTML = "";
+      } else if (!savedMatches.length && !hospMatches.length) {
+        localBox.innerHTML = `<div class="search-panel"><p class="empty">“${esc(q)}” is not in your saved doctors or the Frisco hospital list yet. You can still search the official registry and the web links below, then save a name if you want to keep it.</p></div>`;
+      } else {
+        const saved = savedMatches.length
+          ? `<h3>In your saved doctors</h3>${savedMatches.map(renderSavedDoctorCard).join("")}`
+          : "";
+        const hos = hospMatches.length
+          ? `<h3>In the Frisco hospital list</h3>${hospMatches.map((h) => {
+              const rec = { name: h.name, office: h.name, specialty: "", phone: h.phone, address: h.address };
+              return `<article class="hospital npi-card item">
+                <h3>${esc(h.name)}</h3>
+                <div>${esc(h.address)}</div>
+                <div><a href="${telHref(h.phone)}">${esc(h.phone)}</a></div>
+                ${actionRow(h.name, h.address, { saveHosp: h.name, already: !!alreadySavedDoctor(rec) })}
+              </article>`;
+            }).join("")}`
+          : "";
+        localBox.innerHTML = `<div class="search-panel">${saved}${hos}</div>`;
+      }
+    }
+
+    if (regBox) {
+      if (!q) {
+        regBox.innerHTML = "";
+      } else if (registryStatus === "loading") {
+        regBox.innerHTML = `<div class="search-panel"><p class="hint">${esc(registryMessage)}</p></div>`;
+      } else if (registryStatus === "error" || registryStatus === "empty") {
+        regBox.innerHTML = `<div class="search-panel"><p class="empty">${esc(registryMessage)}</p></div>`;
+      } else if (registryStatus === "ok" && registryResults.length) {
+        const where = doctorScope === "tx" ? "Texas" : "the U.S.";
+        const cards = registryResults.map((r) => `
+          <article class="npi-card item">
+            <div class="kind-badge">${r.kind === "office" ? "Office / clinic" : "Doctor"}</div>
+            <h3>${esc(r.name)}</h3>
+            ${r.specialty ? `<div class="meta">${esc(r.specialty)}</div>` : ""}
+            ${r.address ? `<div class="meta">${esc(r.address)}</div>` : ""}
+            ${r.phone ? `<div class="meta"><a href="${telHref(r.phone)}">${esc(r.phone)}</a></div>` : ""}
+            ${r.npi ? `<div class="meta">NPI ${esc(r.npi)}</div>` : ""}
+            ${actionRow(r.name, r.address, { saveKey: r.key, already: !!alreadySavedDoctor(r) })}
+          </article>`).join("");
+        regBox.innerHTML = `<div class="search-panel">
+          <h3>Official U.S. provider registry</h3>
+          <p class="hint">Real listings from CMS National Provider Identifier (NPI) data, searched through the NIH National Library of Medicine, for ${esc(where)}. This is not a recommendation, and it does not say whether a provider accepts Texas Medicaid — check that on the TMHP site.</p>
+          ${cards}
+        </div>`;
+      } else {
+        regBox.innerHTML = "";
+      }
+    }
+
+    if (webBox) {
+      if (!q) {
+        webBox.innerHTML = "";
+      } else {
+        const flash = copyFlash ? `<p class="copy-flash" role="status">${esc(copyFlash)}</p>` : "";
+        webBox.innerHTML = `<div class="search-panel">
+          <h3>Search this name on the web</h3>
+          <p class="hint">These open official or public search pages with the name you typed. They are lookup links, not a list of recommended doctors.</p>
+          <div class="web-lookups">
+            <a class="search-link" href="${esc(mapsHref(q))}" target="_blank" rel="noopener"><strong>Search Google Maps</strong><small>Looks up “${esc(q)} Frisco TX 75034” for phone, hours, reviews, and directions.</small></a>
+            <a class="search-link" href="https://opl.tmhp.com/" target="_blank" rel="noopener"><strong>Check Texas Medicaid (TMHP)</strong><small>Official Texas Medicaid Online Provider Lookup. On that page, enter ZIP 75034 and pick STAR, STAR+PLUS, or Traditional Medicaid, then paste the name you copied.</small></a>
+            <button type="button" class="btn" data-copy-name="${esc(q)}">Copy name for TMHP Medicaid check</button>
+            <a class="search-link" href="${esc(googleHref(q))}" target="_blank" rel="noopener"><strong>Search Google</strong><small>Searches “${esc(q)} Frisco TX doctor Texas Medicaid”.</small></a>
+            <a class="search-link" href="${esc(healthgradesHref(q))}" target="_blank" rel="noopener"><strong>Search Healthgrades</strong><small>Doctor profiles and reviews for Frisco, TX 75034.</small></a>
+            <a class="search-link" href="${esc(npiWebHref(q, doctorScope))}" target="_blank" rel="noopener"><strong>Search NPI Registry</strong><small>Opens the official CMS NPI Registry page. The registry website does not allow this app to search it directly, so this opens their own search form.</small></a>
+          </div>
+          ${flash}
+        </div>`;
+      }
+    }
+
+    if (myBox) {
+      const list = needles.length ? savedMatches : state.doctors;
+      if (!state.doctors.length) {
+        myBox.innerHTML = `<p class="empty">You have not saved any doctors yet. When you find one you want to keep, type the name, specialty, phone, and address yourself, or use Save to My Doctors from a search result. This app never invents a doctor list.</p>`;
+      } else if (needles.length && !list.length) {
+        myBox.innerHTML = `<p class="empty">None of your saved doctors match “${esc(q)}”.</p>`;
+      } else {
+        myBox.innerHTML = list.map(renderSavedDoctorCard).join("");
+      }
+    }
+    if (myHead) myHead.textContent = needles.length ? "My doctors — matching your search" : "My doctors";
+
+    if (hospBox) {
+      const list = needles.length ? hospMatches : HOSPITALS;
+      if (needles.length && !list.length) {
+        hospBox.innerHTML = `<p class="empty">None of the listed Frisco hospitals match “${esc(q)}”.</p>`;
+      } else {
+        hospBox.innerHTML = `<div class="grid grid-2">${list.map(renderHospitalCard).join("")}</div>`;
+      }
+    }
+    if (hospHead) hospHead.textContent = needles.length ? "Major hospitals and health systems in Frisco — matching your search" : "Major hospitals and health systems in Frisco";
+    if (hospHint && !needles.length) {
+      hospHint.textContent = "Names, addresses, phones, and website links come from each system's official site. This is not an endorsement.";
+    }
+  }
+
+  async function copyNameForTmhp(name) {
+    const text = String(name || "").trim();
+    if (!text) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      copyFlash = "Copied “" + text + "”. Open Check Texas Medicaid (TMHP) and paste it into the lookup.";
+    } catch (_) {
+      copyFlash = "Could not copy automatically. The name is: " + text;
+    }
+    clearTimeout(copyFlashTimer);
+    copyFlashTimer = setTimeout(() => { copyFlash = ""; paintDoctorSearchPanels(); }, 5000);
+    paintDoctorSearchPanels();
+  }
+
+  function saveRecordToDoctors(rec) {
+    const existing = alreadySavedDoctor(rec);
+    if (existing) {
+      copyFlash = existing.name + " is already in My Doctors.";
+      paintDoctorSearchPanels();
+      $("myDoctors")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
+    const row = {
+      id: uid(),
+      name: rec.name,
+      office: rec.office || "",
+      specialty: rec.specialty || "",
+      phone: rec.phone || "",
+      address: rec.address || "",
+      notes: rec.notes || "",
+      npi: rec.npi || ""
+    };
+    state.doctors.push(row);
+    save();
+    copyFlash = "Saved " + row.name + " to My Doctors.";
+    render();
+    $("myDoctors")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
   /* ---------- theme / alerts ---------- */
   function applyTheme() {
     const dark = !!state.settings.dark;
@@ -409,47 +916,45 @@
 
   function renderDoctors() {
     const specOpts = SPECIALTIES.map((s) => `<option value="${esc(s.q)}">${esc(s.label)}</option>`).join("");
-    const mine = state.doctors.length
-      ? state.doctors.map((d) => `
-        <article class="doctor-card item" data-edit-doc="${esc(d.id)}">
-          <div class="head"><div>
-            <h3>${esc(d.name)}</h3>
-            <div class="hint" style="margin:0">${esc(d.specialty || "")}</div>
-            ${d.phone ? `<div><a href="${telHref(d.phone)}">${esc(d.phone)}</a></div>` : ""}
-            ${d.address ? `<div>${esc(d.address)}</div>` : ""}
-            ${d.notes ? `<p style="margin:8px 0 0">${esc(d.notes)}</p>` : ""}
-          </div>
-          <div class="row">
-            <button type="button" data-edit-doc="${esc(d.id)}">Edit</button>
-            <button type="button" class="danger" data-del-doc="${esc(d.id)}">Remove</button>
-          </div></div>
-        </article>`).join("")
-      : `<p class="empty">You have not saved any doctors yet. When you find one you want to keep, type the name, specialty, phone, and address yourself. This app never invents a doctor list.</p>`;
-
-    const hospitals = HOSPITALS.map((h) => `
-      <article class="hospital">
-        <h3>${esc(h.name)}</h3>
-        <div>${esc(h.address)}</div>
-        <div><a href="${telHref(h.phone)}">${esc(h.phone)}</a></div>
-        <p><a href="${esc(h.url)}" target="_blank" rel="noopener">Official website</a></p>
-      </article>`).join("");
+    const txOn = doctorScope === "tx";
 
     return `
       <h1>Find doctors near Frisco</h1>
-      <p class="lede">Pick a specialty, then open a trusted directory. The first link is the official Texas Medicaid provider lookup (TMHP). Other searches are set up for Frisco, TX 75034 where the site allows it. These are search links — not a list of recommended doctors.</p>
+      <p class="lede">Type a doctor's name or a doctor's office, or pick a specialty and open a trusted directory. The official Texas Medicaid provider lookup (TMHP) is included in both places. These are search tools — not a list of recommended doctors.</p>
+      <section class="card" id="docSearchCard">
+        <h2 style="margin-top:0">Search for a doctor or doctor's office</h2>
+        <p class="hint">Type a doctor's name (for example, Dr. Patel or John Smith) or a clinic or office name (for example, Baylor Scott &amp; White). Matches in your saved list and the Frisco hospital list appear as you type. Press Search or pause typing to also look up real listings in the official U.S. provider registry.</p>
+        <form id="docSearchForm">
+          <label class="label" for="docSearch">Doctor or office name</label>
+          <div class="ask-box doc-search-box">
+            <input id="docSearch" maxlength="120" autocomplete="off" spellcheck="false" placeholder="Type a doctor's name or a clinic / office name" value="${esc(doctorQuery)}">
+            <button type="submit" class="primary">Search</button>
+            <button type="button" id="docSearchClear">Clear</button>
+          </div>
+        </form>
+        <div class="row scope-row">
+          <span class="label">Show registry results in</span>
+          <button type="button" class="scope-btn" data-doc-scope="tx" aria-pressed="${txOn ? "true" : "false"}">Texas</button>
+          <button type="button" class="scope-btn" data-doc-scope="us" aria-pressed="${txOn ? "false" : "true"}">All U.S.</button>
+        </div>
+        <div id="docLocalResults"></div>
+        <div id="docRegistryResults"></div>
+        <div id="docWebLinks"></div>
+      </section>
       <section class="card">
         ${field("Specialty", `<select id="specialty">${specOpts}</select>`)}
         <div id="searchLinks" class="links"></div>
         <p class="hint">On the Texas Medicaid lookup, enter ZIP <strong>75034</strong> and pick your program (STAR, STAR+PLUS, or Traditional Medicaid). If another site does not keep the city filled in, enter <strong>Frisco, TX 75034</strong> on that page.</p>
       </section>
-      <h2>My doctors</h2>
+      <h2 id="myDoctorsHeading">My doctors</h2>
       <p class="hint">Saved only on this device. Do not enter a Social Security number, Medicaid or insurance member ID, card number, or password here.</p>
-      <div id="myDoctors">${mine}</div>
+      <div id="myDoctors"></div>
       <section class="card" id="docFormCard">
         <h3 id="docFormTitle">Save a doctor</h3>
         <form id="docForm">
           <input type="hidden" id="docId">
           ${field("Name", `<input id="docName" required maxlength="120" autocomplete="off" placeholder="Full name">`)}
+          ${field("Office or clinic (optional)", `<input id="docOffice" maxlength="160" autocomplete="off" placeholder="Doctor's office or clinic name">`)}
           ${field("Specialty", `<input id="docSpec" maxlength="80" list="specList" placeholder="For example, cardiology">`)}
           <datalist id="specList">${SPECIALTIES.map((s) => `<option value="${esc(s.label)}">`).join("")}</datalist>
           ${field("Phone", `<input id="docPhone" maxlength="30" inputmode="tel" autocomplete="off" placeholder="Optional">`)}
@@ -461,9 +966,9 @@
           </div>
         </form>
       </section>
-      <h2>Major hospitals and health systems in Frisco</h2>
-      <p class="hint">Names, addresses, phones, and website links come from each system's official site. This is not an endorsement.</p>
-      <div class="grid grid-2">${hospitals}</div>
+      <h2 id="hospitalHeading">Major hospitals and health systems in Frisco</h2>
+      <p class="hint" id="hospitalHint">Names, addresses, phones, and website links come from each system's official site. This is not an endorsement.</p>
+      <div id="hospitalList"></div>
     `;
   }
 
@@ -1078,7 +1583,7 @@
       <h1>My Doctor — visit summary</h1>
       <p>Printed ${esc(formatWhen(new Date().toISOString()))}. This is not medical advice.</p>
       <h2>My doctors</h2>
-      ${state.doctors.length ? `<ul>${state.doctors.map((d) => `<li><strong>${esc(d.name)}</strong>${d.specialty ? " · " + esc(d.specialty) : ""}${d.phone ? " · " + esc(d.phone) : ""}${d.address ? " · " + esc(d.address) : ""}</li>`).join("")}</ul>` : "<p>None saved.</p>"}
+      ${state.doctors.length ? `<ul>${state.doctors.map((d) => `<li><strong>${esc(d.name)}</strong>${d.office ? " · " + esc(d.office) : ""}${d.specialty ? " · " + esc(d.specialty) : ""}${d.phone ? " · " + esc(d.phone) : ""}${d.address ? " · " + esc(d.address) : ""}</li>`).join("")}</ul>` : "<p>None saved.</p>"}
       <h2>Recent blood pressure</h2>
       ${readings.length ? `<ul>${readings.map((r) => {
         const c = bpCategory(r.sys, r.dia);
@@ -1121,6 +1626,10 @@
       $("specialty")?.addEventListener("change", paintSearchLinks);
       $("docForm")?.addEventListener("submit", onSaveDoctor);
       $("docCancel")?.addEventListener("click", () => { clearDocForm(); });
+      $("docSearchForm")?.addEventListener("submit", onDoctorSearchSubmit);
+      $("docSearchClear")?.addEventListener("click", onDoctorSearchClear);
+      $("docSearch")?.addEventListener("input", onDoctorSearchInput);
+      paintDoctorSearchPanels();
     }
     if (view === "bp") {
       const when = $("bpWhen");
@@ -1185,7 +1694,7 @@
 
   function clearDocForm() {
     $("docId").value = "";
-    $("docName").value = $("docSpec").value = $("docPhone").value = $("docAddr").value = $("docNotes").value = "";
+    $("docName").value = $("docOffice").value = $("docSpec").value = $("docPhone").value = $("docAddr").value = $("docNotes").value = "";
     $("docFormTitle").textContent = "Save a doctor";
     $("docSaveBtn").textContent = "Save doctor";
     $("docCancel").classList.add("hidden");
@@ -1193,6 +1702,7 @@
   function fillDocForm(d) {
     $("docId").value = d.id;
     $("docName").value = d.name || "";
+    if ($("docOffice")) $("docOffice").value = d.office || "";
     $("docSpec").value = d.specialty || "";
     $("docPhone").value = d.phone || "";
     $("docAddr").value = d.address || "";
@@ -1204,13 +1714,16 @@
   }
   function onSaveDoctor(e) {
     e.preventDefault();
+    const existing = state.doctors.find((d) => d.id === $("docId").value) || {};
     const rec = {
       id: $("docId").value || uid(),
       name: $("docName").value.trim(),
+      office: ($("docOffice") && $("docOffice").value.trim()) || "",
       specialty: $("docSpec").value.trim(),
       phone: $("docPhone").value.trim(),
       address: $("docAddr").value.trim(),
-      notes: $("docNotes").value.trim()
+      notes: $("docNotes").value.trim(),
+      npi: existing.npi || ""
     };
     if (!rec.name) return;
     const i = state.doctors.findIndex((d) => d.id === rec.id);
@@ -1412,6 +1925,37 @@
     const go = e.target.closest("[data-go]");
     if (go) { view = go.getAttribute("data-go"); render(); return; }
 
+    const scopeBtn = e.target.closest("[data-doc-scope]");
+    if (scopeBtn) {
+      const next = scopeBtn.getAttribute("data-doc-scope");
+      if (next === "tx" || next === "us") {
+        doctorScope = next;
+        paintDoctorSearchPanels();
+        if (doctorQuery.trim().length >= 2) {
+          clearTimeout(registryTimer);
+          runRegistrySearch(doctorQuery, doctorScope);
+        }
+      }
+      return;
+    }
+    const copyBtn = e.target.closest("[data-copy-name]");
+    if (copyBtn) {
+      copyNameForTmhp(copyBtn.getAttribute("data-copy-name"));
+      return;
+    }
+    const saveReg = e.target.closest("[data-save-reg]");
+    if (saveReg) {
+      const rec = registryResults.find((r) => r.key === saveReg.getAttribute("data-save-reg"));
+      if (rec) saveRecordToDoctors(rec);
+      return;
+    }
+    const saveHosp = e.target.closest("[data-save-hosp]");
+    if (saveHosp) {
+      const h = HOSPITALS.find((x) => x.name === saveHosp.getAttribute("data-save-hosp"));
+      if (h) saveRecordToDoctors({ name: h.name, office: h.name, specialty: "", phone: h.phone, address: h.address, notes: "", npi: "" });
+      return;
+    }
+
     const ed = e.target.closest("[data-edit-doc]");
     if (ed) {
       const d = state.doctors.find((x) => x.id === ed.getAttribute("data-edit-doc"));
@@ -1537,8 +2081,45 @@
     if (view === "more") render();
   });
 
+  function showUpdateBanner() {
+    if ($("updBanner")) return;
+    const b = document.createElement("button");
+    b.id = "updBanner";
+    b.type = "button";
+    b.className = "upd-bar";
+    b.textContent = "Update available — tap to refresh";
+    b.addEventListener("click", () => {
+      b.textContent = "Updating…";
+      try { if (swReg && swReg.waiting) swReg.waiting.postMessage({ type: "SKIP_WAITING" }); } catch (_) {}
+      setTimeout(() => { location.reload(); }, 300);
+    });
+    document.body.appendChild(b);
+  }
+  function askSwVersion(sw) {
+    return new Promise((res) => {
+      if (!sw) return res(null);
+      const ch = new MessageChannel();
+      const tmr = setTimeout(() => { res(null); }, 2000);
+      ch.port1.onmessage = (ev) => { clearTimeout(tmr); res(ev.data && ev.data.version); };
+      try { sw.postMessage({ type: "VERSION" }, [ch.port2]); } catch (_) { clearTimeout(tmr); res(null); }
+    });
+  }
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js").catch(() => {});
+    navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" }).then((reg) => {
+      swReg = reg;
+      function watch(w) {
+        if (w) w.addEventListener("statechange", () => {
+          if (w.state === "installed" && navigator.serviceWorker.controller) showUpdateBanner();
+        });
+      }
+      if (reg.waiting && navigator.serviceWorker.controller) showUpdateBanner();
+      reg.addEventListener("updatefound", () => { watch(reg.installing); });
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) reg.update().catch(() => {}); });
+    }).catch(() => {});
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      askSwVersion(navigator.serviceWorker.controller).then((v) => { if (v && v !== SW_NAME) showUpdateBanner(); });
+    });
+    askSwVersion(navigator.serviceWorker.controller).then((v) => { if (v && v !== SW_NAME) showUpdateBanner(); });
   }
 
   applyTheme();

@@ -248,3 +248,46 @@ html[data-theme="dark"] .chips button.on { color: #083734; }
   .ask-box { flex-direction: column; }
   .ask-box button { width: 100%; min-height: 48px; }
 }
+
+.app-version {
+  text-align: center; color: var(--mut); font-size: 0.88rem;
+  margin: 4px 0 0; padding: 0 14px 8px;
+}
+.upd-bar {
+  position: fixed; left: 50%; top: 10px; transform: translateX(-50%);
+  z-index: 60; background: var(--acc); color: #fff; border: 0;
+  border-radius: 999px; padding: 12px 20px; font-size: 1rem; font-weight: 700;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25); cursor: pointer;
+  max-width: calc(100% - 24px);
+}
+html[data-theme="dark"] .upd-bar { color: #083734; }
+.doc-search-box { align-items: stretch; margin-bottom: 12px; }
+.doc-search-box input { margin: 0; flex: 1; font-size: 1.05rem; min-height: 48px; }
+.doc-search-box button { flex: none; white-space: nowrap; }
+.scope-row { gap: 8px; margin: 0 0 14px; }
+.scope-row .label { margin: 0 8px 0 0; }
+.scope-btn[aria-pressed="true"] {
+  background: var(--acc); border-color: var(--acc); color: #fff; font-weight: 700;
+}
+html[data-theme="dark"] .scope-btn[aria-pressed="true"] { color: #083734; }
+.search-panel { margin: 0 0 14px; }
+.search-panel h3 { margin: 0 0 8px; }
+.npi-card .meta { color: var(--mut); font-size: 0.92rem; margin: 2px 0; }
+.npi-card .kind-badge {
+  display: inline-flex; align-items: center; border-radius: 999px;
+  padding: 3px 10px; font-size: 0.8rem; font-weight: 700;
+  background: var(--acc-soft); color: var(--acc-2); margin: 0 0 6px;
+}
+html[data-theme="dark"] .npi-card .kind-badge { color: var(--acc); }
+.npi-card .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.npi-card .actions a,
+.npi-card .actions button { min-height: 44px; }
+.copy-flash { color: var(--ok); font-weight: 700; margin: 8px 0 0; }
+.web-lookups { display: grid; gap: 8px; }
+@media (max-width: 560px) {
+  .doc-search-box { flex-direction: column; }
+  .doc-search-box button { width: 100%; }
+}
+@media print {
+  .app-version, .upd-bar, #docSearchCard { display: none !important; }
+}
