@@ -323,3 +323,5 @@ html[data-theme="dark"] .person-pick button[aria-pressed="true"] { color: #08373
 @media print {
   .booking-modal, #homeAppts .actions, #familyCard { display: none !important; }
 }
+
+.appt-filter button { white-space: normal; text-align: center; line-height: 1.2; }

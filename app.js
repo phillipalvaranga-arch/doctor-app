@@ -68,11 +68,16 @@
   ];
 
   let state = load();
+  if (state && state._persistFamily) {
+    delete state._persistFamily;
+    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (_) {}
+  }
+
   let view = "doctors";
   let deferredInstall = null;
   let lastNotified = {}; // medId|date|time -> true this session
-  const APP_VERSION = "v5";
-  const SW_NAME = "mydoctor-v5";
+  const APP_VERSION = "v6";
+  const SW_NAME = "mydoctor-v6";
   let doctorQuery = "";
   let doctorScope = "tx"; // "tx" or "us"
   let registryResults = [];
@@ -138,9 +143,12 @@
       if (!raw) return empty();
       const d = JSON.parse(raw);
       const merged = Object.assign(empty(), d, { settings: Object.assign(empty().settings, d.settings || {}) });
-      if (!Array.isArray(d.people)) merged.people = defaultPeople();
+      if (!Array.isArray(d.people)) merged.people = [];
       else merged.people = d.people.map(normalizePerson).filter(Boolean);
-      return migratePayerLabel(merged);
+      const dirty = ensureDefaultPeople(merged);
+      migratePayerLabel(merged);
+      if (dirty) merged._persistFamily = true;
+      return merged;
     } catch {
       return empty();
     }
@@ -358,13 +366,16 @@
     ["brother", "Brother"],
     ["sister", "Sister"],
     ["grandchild", "Grandchild"],
+    ["family", "Family"],
     ["other", "Other"]
   ];
 
   function defaultPeople() {
     return [
       { id: "person-phillip", name: "Phillip Alvaranga", relationship: "self", age: 58 },
-      { id: "person-david", name: "David Alvaranga", relationship: "son", age: 12 }
+      { id: "person-david", name: "David Alvaranga", relationship: "son", age: 12 },
+      { id: "person-furna", name: "Furna Alvaranga", relationship: "wife", age: "", aka: "Nadine" },
+      { id: "person-moriah", name: "Moriah Alvaranga", relationship: "family", age: "" }
     ];
   }
   function normalizePerson(p) {
@@ -380,7 +391,80 @@
     }
     let rel = String(p.relationship || "").trim().slice(0, 40);
     if (!rel) rel = "other";
-    return { id: p.id || uid(), name, relationship: rel, age };
+    const aka = String(p.aka || "").trim().slice(0, 80);
+    const rec = { id: p.id || uid(), name, relationship: rel, age };
+    if (aka) rec.aka = aka;
+    return rec;
+  }
+  function nameKey(s) {
+    return String(s || "").trim().toLowerCase().replace(/["']/g, "").replace(/\s+/g, " ");
+  }
+  function defaultNameAliases(def) {
+    const set = new Set();
+    const add = (v) => { const k = nameKey(v); if (k) set.add(k); };
+    add(def.name);
+    add((def.name || "").split(" ")[0]);
+    if (def.aka) {
+      add(def.aka);
+      add(def.aka + " Alvaranga");
+    }
+    if (def.id === "person-furna") {
+      ["Furna", "Furna Alvaranga", "Nadine", "Nadine Alvaranga",
+       "Furna Nadine Alvaranga", "Nadine Vernon-Alvaranga",
+       "Furna Vernon-Alvaranga", "Furna Nadine Vernon-Alvaranga"].forEach(add);
+    }
+    return set;
+  }
+  function ensureDefaultPeople(data) {
+    if (!Array.isArray(data.people)) data.people = [];
+    data.people = data.people.map(normalizePerson).filter(Boolean);
+    const before = JSON.stringify({ people: data.people, appointments: data.appointments || [] });
+    const defaults = defaultPeople();
+    const used = new Set();
+    for (const def of defaults) {
+      let hit = data.people.find((p) => p.id === def.id && !used.has(p.id));
+      if (!hit) {
+        const aliases = defaultNameAliases(def);
+        hit = data.people.find((p) => !used.has(p.id) && aliases.has(nameKey(p.name)));
+      }
+      if (hit) {
+        used.add(hit.id);
+        if (nameKey(hit.name) !== nameKey(def.name) && defaultNameAliases(def).has(nameKey(hit.name))) {
+          if (def.id === "person-furna" && !hit.aka) {
+            const prev = String(hit.name || "").trim();
+            if (/nadine/i.test(prev) && !/furna/i.test(prev)) hit.aka = "Nadine";
+          }
+          hit.name = def.name;
+        }
+        if (def.aka && !hit.aka) hit.aka = def.aka;
+        if (!hit.relationship || hit.relationship === "other") hit.relationship = def.relationship;
+        if ((hit.age === "" || hit.age == null) && def.age !== "" && def.age != null) hit.age = def.age;
+      } else {
+        data.people.push(normalizePerson(Object.assign({}, def)));
+      }
+    }
+    if (Array.isArray(data.appointments)) {
+      data.appointments.forEach((a) => {
+        const p = data.people.find((x) => x.id === a.patientId);
+        if (p) {
+          a.patientName = p.name;
+          return;
+        }
+        if (!a.patientName) return;
+        const k = nameKey(a.patientName);
+        const def = defaults.find((d) => defaultNameAliases(d).has(k));
+        if (!def) return;
+        const match = data.people.find((x) => x.id === def.id || nameKey(x.name) === nameKey(def.name));
+        if (match) {
+          if (!a.patientId) a.patientId = match.id;
+          a.patientName = match.name;
+        } else {
+          a.patientName = def.name;
+        }
+      });
+    }
+    const after = JSON.stringify({ people: data.people, appointments: data.appointments || [] });
+    return before !== after;
   }
   function personById(id) {
     if (!id) return null;
@@ -398,15 +482,16 @@
     const rel = String(p.relationship || "").toLowerCase();
     const bits = [];
     if (rel === "self" || rel === "me" || rel === "myself") bits.push("me");
-    else if (p.relationship) bits.push(String(p.relationship));
+    else if (p.relationship) bits.push(relationshipLabel(p.relationship));
+    if (p.aka) bits.push("also " + p.aka);
     if (p.age !== "" && p.age != null) bits.push("age " + p.age);
     return bits.length ? p.name + " (" + bits.join(", ") + ")" : p.name;
   }
   function personNameOf(a) {
     if (!a) return "";
-    if (a.patientName) return a.patientName;
     const p = personById(a.patientId);
-    return p ? p.name : "";
+    if (p && p.name) return p.name;
+    return a.patientName || "";
   }
   function forPhrase(p) {
     if (!p) return "for [name]";
@@ -425,7 +510,7 @@
       grandpa: "my grandfather", friend: "my friend"
     };
     if (named[rel]) return "for " + named[rel] + (name ? " " + name : "") + agePart;
-    if (rel && rel !== "other") return "for my " + rel + (name ? " " + name : "") + agePart;
+    if (rel && rel !== "other" && rel !== "family") return "for my " + rel + (name ? " " + name : "") + agePart;
     return "for " + (name || "[name]") + agePart;
   }
   function relSelectOptions(selected) {
@@ -1465,10 +1550,9 @@
   function patientFilterBar() {
     const people = state.people || [];
     const btns = [`<button type="button" class="scope-btn" data-appt-filter="all" aria-pressed="${apptFilter === "all" ? "true" : "false"}">Everyone</button>`]
-      .concat(people.map((p) => {
-        const short = (p.name || "").split(" ")[0] || p.name;
-        return `<button type="button" class="scope-btn" data-appt-filter="${esc(p.id)}" aria-pressed="${apptFilter === p.id ? "true" : "false"}">${esc(short)}</button>`;
-      }));
+      .concat(people.map((p) =>
+        `<button type="button" class="scope-btn" data-appt-filter="${esc(p.id)}" aria-pressed="${apptFilter === p.id ? "true" : "false"}">${esc(p.name)}</button>`
+      ));
     return `<div class="row scope-row appt-filter" role="group" aria-label="Filter appointments by person">${btns.join("")}</div>`;
   }
   function homeUpcomingBlock() {
@@ -1565,7 +1649,7 @@
       <article class="item">
         <div class="head"><div>
           <h3>${esc(p.name)}</h3>
-          <div>${esc(relationshipLabel(p.relationship))}${p.age !== "" && p.age != null ? " · age " + esc(p.age) : ""}</div>
+          <div>${esc(relationshipLabel(p.relationship))}${p.aka ? " · also goes by " + esc(p.aka) : ""}${p.age !== "" && p.age != null ? " · age " + esc(p.age) : ""}</div>
         </div>
         <div class="row">
           <button type="button" data-edit-person="${esc(p.id)}">Edit</button>
@@ -1575,7 +1659,7 @@
     return `
       <section class="card" id="familyCard">
         <h2 style="margin-top:0">Family members</h2>
-        <p class="hint">Phillip and David are listed to start with. Add anyone else, such as your wife Nadine. Only a name, relationship, and age are stored — no Social Security number, date of birth, or insurance member ID.</p>
+        <p class="hint">Phillip Alvaranga, David Alvaranga, Furna Alvaranga (who also goes by Nadine), and Moriah Alvaranga are listed to start with. You can edit a name, relationship, or age. Only those details are stored — no Social Security number, date of birth, or insurance member ID.</p>
         <div class="people-list">${rows}</div>
         <form id="personForm">
           <input type="hidden" id="personId">
@@ -2233,11 +2317,13 @@
   }
   function onSavePerson(e) {
     e.preventDefault();
+    const existing = (state.people || []).find((x) => x.id === $("personId").value) || {};
     const rec = normalizePerson({
       id: $("personId").value || uid(),
       name: $("personName").value,
       relationship: $("personRel").value,
-      age: $("personAge").value
+      age: $("personAge").value,
+      aka: existing.aka || ""
     });
     if (!rec) return;
     if (!state.people) state.people = [];
@@ -2290,8 +2376,9 @@
         next.appointments = Array.isArray(d.appointments) ? d.appointments : [];
         next.questions = Array.isArray(d.questions) ? d.questions : [];
         next.askHistory = Array.isArray(d.askHistory) ? d.askHistory : [];
-        if (!Array.isArray(d.people)) next.people = defaultPeople();
+        if (!Array.isArray(d.people)) next.people = [];
         else next.people = d.people.map(normalizePerson).filter(Boolean);
+        ensureDefaultPeople(next);
         next.settings = Object.assign(empty().settings, d.settings || {});
         state = migratePayerLabel(next);
         save();
@@ -2428,7 +2515,7 @@
 
           <div class="booking-step">
             <h3>4. Send a request message</h3>
-            <p class="hint">The wording changes with who you picked, such as “for myself,” “for my son David,” or “for my wife Nadine.” You can mention Texas Medicaid as plain text. Do not include a member ID, Social Security number, or date of birth.</p>
+            <p class="hint">The wording changes with who you picked, such as “for myself, Phillip Alvaranga,” “for my son David Alvaranga,” or “for my wife Furna Alvaranga.” You can mention Texas Medicaid as plain text. Do not include a member ID, Social Security number, or date of birth.</p>
             ${field("Reason for the visit", `<input id="bookReason" maxlength="200" placeholder="For example, a checkup or a follow-up" value="${esc(draft.reason)}">`)}
             ${field("Preferred days and times", `<input id="bookPrefs" maxlength="200" placeholder="For example, weekday mornings after 9" value="${esc(draft.prefs)}">`)}
             <label class="chk"><input type="checkbox" id="bookMedicaid" ${draft.medicaid ? "checked" : ""}> Mention that coverage is Texas Medicaid (no member ID is included)</label>

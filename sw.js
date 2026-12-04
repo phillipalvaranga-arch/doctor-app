@@ -1,5 +1,5 @@
-const C = 'mydoctor-v5';
-const V = '?v=5';
+const C = 'mydoctor-v6';
+const V = '?v=6';
 const F = [
   './',
   'index.html',
