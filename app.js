@@ -71,8 +71,8 @@
   let view = "doctors";
   let deferredInstall = null;
   let lastNotified = {}; // medId|date|time -> true this session
-  const APP_VERSION = "v4";
-  const SW_NAME = "mydoctor-v4";
+  const APP_VERSION = "v5";
+  const SW_NAME = "mydoctor-v5";
   let doctorQuery = "";
   let doctorScope = "tx"; // "tx" or "us"
   let registryResults = [];
@@ -84,6 +84,11 @@
   let copyFlash = "";
   let copyFlashTimer = null;
   let swReg = null;
+  let apptFilter = "all";
+  let booking = null;
+  let bookingPersonId = "";
+  let bookingFlash = "";
+
 
   function uid() {
     return (crypto.randomUUID && crypto.randomUUID()) ||
@@ -100,6 +105,7 @@
       appointments: [],
       questions: [],
       askHistory: [],
+      people: defaultPeople(),
       settings: { dark: false, notify: false }
     };
   }
@@ -132,6 +138,8 @@
       if (!raw) return empty();
       const d = JSON.parse(raw);
       const merged = Object.assign(empty(), d, { settings: Object.assign(empty().settings, d.settings || {}) });
+      if (!Array.isArray(d.people)) merged.people = defaultPeople();
+      else merged.people = d.people.map(normalizePerson).filter(Boolean);
       return migratePayerLabel(merged);
     } catch {
       return empty();
@@ -338,6 +346,165 @@
     });
   }
   function digitsOnly(s) { return String(s || "").replace(/\D/g, ""); }
+
+  const REL_OPTIONS = [
+    ["self", "Me (myself)"],
+    ["son", "Son"],
+    ["daughter", "Daughter"],
+    ["wife", "Wife"],
+    ["husband", "Husband"],
+    ["mother", "Mother"],
+    ["father", "Father"],
+    ["brother", "Brother"],
+    ["sister", "Sister"],
+    ["grandchild", "Grandchild"],
+    ["other", "Other"]
+  ];
+
+  function defaultPeople() {
+    return [
+      { id: "person-phillip", name: "Phillip Alvaranga", relationship: "self", age: 58 },
+      { id: "person-david", name: "David Alvaranga", relationship: "son", age: 12 }
+    ];
+  }
+  function normalizePerson(p) {
+    if (!p || typeof p !== "object") return null;
+    const name = String(p.name || "").trim().slice(0, 80);
+    if (!name) return null;
+    let age = p.age;
+    if (age === "" || age == null) age = "";
+    else {
+      age = Number(age);
+      if (!Number.isFinite(age) || age < 0 || age > 120) age = "";
+      else age = Math.round(age);
+    }
+    let rel = String(p.relationship || "").trim().slice(0, 40);
+    if (!rel) rel = "other";
+    return { id: p.id || uid(), name, relationship: rel, age };
+  }
+  function personById(id) {
+    if (!id) return null;
+    return (state.people || []).find((p) => p.id === id) || null;
+  }
+  function relationshipLabel(rel) {
+    const r = String(rel || "").trim().toLowerCase();
+    const hit = REL_OPTIONS.find((x) => x[0] === r);
+    if (hit) return hit[1].replace(/^Me \(myself\)$/, "Me");
+    if (!r || r === "other") return "Family member";
+    return r.charAt(0).toUpperCase() + r.slice(1);
+  }
+  function personOptionLabel(p) {
+    if (!p) return "";
+    const rel = String(p.relationship || "").toLowerCase();
+    const bits = [];
+    if (rel === "self" || rel === "me" || rel === "myself") bits.push("me");
+    else if (p.relationship) bits.push(String(p.relationship));
+    if (p.age !== "" && p.age != null) bits.push("age " + p.age);
+    return bits.length ? p.name + " (" + bits.join(", ") + ")" : p.name;
+  }
+  function personNameOf(a) {
+    if (!a) return "";
+    if (a.patientName) return a.patientName;
+    const p = personById(a.patientId);
+    return p ? p.name : "";
+  }
+  function forPhrase(p) {
+    if (!p) return "for [name]";
+    const name = (p.name || "").trim();
+    const agePart = (p.age !== "" && p.age != null) ? ", age " + p.age : "";
+    const rel = String(p.relationship || "").trim().toLowerCase();
+    if (rel === "self" || rel === "me" || rel === "myself") {
+      return "for myself" + (name ? ", " + name : "") + agePart;
+    }
+    const named = {
+      son: "my son", daughter: "my daughter", wife: "my wife", husband: "my husband",
+      mother: "my mother", mom: "my mother", father: "my father", dad: "my father",
+      brother: "my brother", sister: "my sister",
+      grandson: "my grandson", granddaughter: "my granddaughter", grandchild: "my grandchild",
+      grandfather: "my grandfather", grandmother: "my grandmother", grandma: "my grandmother",
+      grandpa: "my grandfather", friend: "my friend"
+    };
+    if (named[rel]) return "for " + named[rel] + (name ? " " + name : "") + agePart;
+    if (rel && rel !== "other") return "for my " + rel + (name ? " " + name : "") + agePart;
+    return "for " + (name || "[name]") + agePart;
+  }
+  function relSelectOptions(selected) {
+    const sel = String(selected || "other");
+    return REL_OPTIONS.map(([v, lab]) =>
+      `<option value="${esc(v)}" ${v === sel ? "selected" : ""}>${esc(lab)}</option>`
+    ).join("");
+  }
+  function personSelectOptions(selectedId) {
+    return `<option value="">Select who this is for</option>` +
+      (state.people || []).map((p) =>
+        `<option value="${esc(p.id)}" ${p.id === selectedId ? "selected" : ""}>${esc(personOptionLabel(p))}</option>`
+      ).join("");
+  }
+  function isSaturdayIso(iso) {
+    if (!iso) return false;
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return false;
+    return tzParts(d).weekday === "Sat";
+  }
+  function saturdayNoteHtml(show) {
+    if (!show) return "";
+    return `<div class="callout warn sabbath-warn" role="status">This time falls on a Saturday. You observe the Sabbath, so you may want to pick a different day unless there is an urgent need.</div>`;
+  }
+  function updateSabbathWarning(inputId, boxId) {
+    const input = $(inputId);
+    const box = $(boxId);
+    if (!box) return;
+    const show = !!(input && input.value && isSaturdayIso(fromLocalInput(input.value)));
+    box.innerHTML = saturdayNoteHtml(show);
+  }
+  function apptStatusLabel(s) {
+    return ({ requested: "Requested", confirmed: "Confirmed", completed: "Completed", canceled: "Canceled" })[s] || "";
+  }
+  function bookingCity(doc) {
+    if (doc && doc.city) {
+      const city = titleCaseWords(String(doc.city).trim());
+      const st = String(doc.state || "").trim().toUpperCase();
+      return st ? city + ", " + st : city;
+    }
+    const addr = String((doc && doc.address) || "");
+    const m = addr.match(/,\s*([^,]+),\s*([A-Za-z]{2})(?:\s+\d{5})?/);
+    if (m) return titleCaseWords(m[1].trim()) + ", " + m[2].toUpperCase();
+    if (/\bfrisco\b/i.test(addr)) return "Frisco, TX";
+    return "Frisco, TX";
+  }
+  function bookingLinks(doc) {
+    const city = bookingCity(doc);
+    const name = (doc && doc.name) || "";
+    return {
+      google: "https://www.google.com/search?q=" + encodeURIComponent([name, city, "book appointment"].filter(Boolean).join(" ")),
+      zocdoc: "https://www.zocdoc.com/search?address=" + encodeURIComponent(city) + "&query=" + encodeURIComponent(name || "doctor"),
+      healthgrades: "https://www.healthgrades.com/usearch?what=" + encodeURIComponent(name) + "&where=" + encodeURIComponent(city)
+    };
+  }
+  function requestMessage(person, reason, prefs, medicaid) {
+    const who = person ? forPhrase(person) : "for [name]";
+    const why = String(reason || "").trim() || "[reason]";
+    const when = String(prefs || "").trim() || "[preferred days and times]";
+    let msg = "I'd like to schedule an appointment " + who + ", for " + why + "; preferred days/times: " + when + ".";
+    if (medicaid) msg += " Coverage is Texas Medicaid.";
+    msg += " Please confirm the appointment time with me. Thank you.";
+    return msg;
+  }
+  function mailtoHref(subject, body) {
+    return "mailto:?subject=" + encodeURIComponent(subject) + "&body=" + encodeURIComponent(body);
+  }
+  function smsHref(phone, body) {
+    const raw = digitsOnly(phone);
+    let dest = "";
+    if (raw) dest = raw.length === 10 ? "+1" + raw : "+" + raw.replace(/^\+/, "");
+    const ios = /iPad|iPhone|iPod/.test(navigator.userAgent || "");
+    return "sms:" + dest + (ios ? "&" : "?") + "body=" + encodeURIComponent(body);
+  }
+  function requestSubject(person, doctor) {
+    const who = person ? (forPhrase(person).replace(/^for\s+/, "")) : "a patient";
+    return "Appointment request" + (doctor ? " with " + doctor : "") + " for " + who;
+  }
+
 
   function mapsHref(query, address) {
     const q = [query, address || (LOC)].filter(Boolean).join(" ");
@@ -547,7 +714,7 @@
 
   function renderSavedDoctorCard(d) {
     return `
-      <article class="doctor-card item" data-edit-doc="${esc(d.id)}">
+      <article class="doctor-card item">
         <div class="head"><div>
           <h3>${esc(d.name)}</h3>
           ${d.office ? `<div class="hint" style="margin:0">${esc(d.office)}</div>` : ""}
@@ -560,6 +727,9 @@
           <button type="button" data-edit-doc="${esc(d.id)}">Edit</button>
           <button type="button" class="danger" data-del-doc="${esc(d.id)}">Remove</button>
         </div></div>
+        <div class="actions">
+          <button type="button" class="primary" data-book-doc="${esc(d.id)}">Make appointment</button>
+        </div>
       </article>`;
   }
   function renderHospitalCard(h) {
@@ -569,6 +739,9 @@
         <div>${esc(h.address)}</div>
         <div><a href="${telHref(h.phone)}">${esc(h.phone)}</a></div>
         <p><a href="${esc(h.url)}" target="_blank" rel="noopener">Official website</a></p>
+        <div class="actions">
+          <button type="button" class="primary" data-book-hosp="${esc(h.name)}">Make appointment</button>
+        </div>
       </article>`;
   }
   function actionRow(name, address, opts) {
@@ -579,11 +752,17 @@
     const saveBtn = already
       ? `<button type="button" disabled>Already in My Doctors</button>`
       : saveAttr
-        ? `<button type="button" class="primary" ${saveAttr}>Save to My Doctors</button>`
+        ? `<button type="button" ${saveAttr}>Save to My Doctors</button>`
         : saveHosp
-          ? `<button type="button" class="primary" ${saveHosp}>Save to My Doctors</button>`
+          ? `<button type="button" ${saveHosp}>Save to My Doctors</button>`
           : "";
+    const bookAttr = opts && opts.bookReg ? `data-book-reg="${esc(opts.bookReg)}"`
+      : opts && opts.bookHosp ? `data-book-hosp="${esc(opts.bookHosp)}"`
+      : opts && opts.bookDoc ? `data-book-doc="${esc(opts.bookDoc)}"`
+      : "";
+    const bookBtn = bookAttr ? `<button type="button" class="primary" ${bookAttr}>Make appointment</button>` : "";
     return `<div class="actions">
+      ${bookBtn}
       ${saveBtn}
       <a class="btn" href="${esc(maps)}" target="_blank" rel="noopener">Google Maps</a>
       <button type="button" data-copy-name="${esc(name)}">Copy name for TMHP Medicaid check</button>
@@ -631,7 +810,7 @@
                 <h3>${esc(h.name)}</h3>
                 <div>${esc(h.address)}</div>
                 <div><a href="${telHref(h.phone)}">${esc(h.phone)}</a></div>
-                ${actionRow(h.name, h.address, { saveHosp: h.name, already: !!alreadySavedDoctor(rec) })}
+                ${actionRow(h.name, h.address, { saveHosp: h.name, already: !!alreadySavedDoctor(rec), bookHosp: h.name })}
               </article>`;
             }).join("")}`
           : "";
@@ -656,7 +835,7 @@
             ${r.address ? `<div class="meta">${esc(r.address)}</div>` : ""}
             ${r.phone ? `<div class="meta"><a href="${telHref(r.phone)}">${esc(r.phone)}</a></div>` : ""}
             ${r.npi ? `<div class="meta">NPI ${esc(r.npi)}</div>` : ""}
-            ${actionRow(r.name, r.address, { saveKey: r.key, already: !!alreadySavedDoctor(r) })}
+            ${actionRow(r.name, r.address, { saveKey: r.key, already: !!alreadySavedDoctor(r), bookReg: r.key })}
           </article>`).join("");
         regBox.innerHTML = `<div class="search-panel">
           <h3>Official U.S. provider registry</h3>
@@ -824,14 +1003,27 @@
         }).join(" ")
       );
     }
+    const soonAppt = soonAppointments();
+    if (soonAppt.length) {
+      parts.push(
+        `<strong>Appointment reminder:</strong> ` +
+        soonAppt.map((a) => {
+          const day = daysFromToday(chicagoISODate(new Date(a.at))) === 0 ? "today" : "tomorrow";
+          const who = personNameOf(a);
+          return `${who ? esc(who) + " · " : ""}${esc(a.doctor || "Doctor")} ${day}, ${esc(formatWhen(a.at))}`;
+        }).join("; ")
+      );
+    }
     if (!parts.length) {
       bar.className = "alert-bar hidden";
       bar.innerHTML = "";
       return;
     }
     bar.className = "alert-bar";
-    bar.innerHTML = parts.join("<br>") +
-      ` <button type="button" class="icon-btn" data-go="meds">Open Medicines</button>`;
+    let btns = "";
+    if (due.length || soonRefill.length) btns += ` <button type="button" class="icon-btn" data-go="meds">Open Medicines</button>`;
+    if (soonAppt.length) btns += ` <button type="button" class="icon-btn" data-go="visits">Open appointments</button>`;
+    bar.innerHTML = parts.join("<br>") + btns;
 
     if (state.settings.notify && "Notification" in window && Notification.permission === "granted") {
       const today = chicagoISODate();
@@ -847,7 +1039,29 @@
           });
         } catch { /* ignore */ }
       }
+      for (const a of soonAppt) {
+        const k = "appt|" + a.id + "|" + today;
+        if (lastNotified[k]) continue;
+        lastNotified[k] = true;
+        const day = daysFromToday(chicagoISODate(new Date(a.at))) === 0 ? "today" : "tomorrow";
+        const who = personNameOf(a);
+        try {
+          new Notification("My Doctor appointment", {
+            body: (who ? who + " · " : "") + (a.doctor || "Appointment") + " " + day + ", " + formatWhen(a.at),
+            icon: "icons/icon-192.png",
+            tag: k
+          });
+        } catch { /* ignore */ }
+      }
     }
+  }
+
+  function soonAppointments() {
+    return upcomingSplit().up.filter((a) => {
+      if (a.status === "canceled") return false;
+      const d = daysFromToday(chicagoISODate(new Date(a.at)));
+      return d === 0 || d === 1;
+    });
   }
 
   function fmtTime(hhmm) {
@@ -892,21 +1106,55 @@
     ev += "END:VCALENDAR\r\n";
     downloadText((med.name || "medicine").replace(/\W+/g, "-").toLowerCase() + "-reminder.ics", ev);
   }
+  function apptSummary(a) {
+    const who = personNameOf(a);
+    return "Appointment" + (who ? " for " + who : "") + (a.doctor ? " with " + a.doctor : "");
+  }
   function apptIcs(a) {
     const start = icsDateTime(a.at);
     const endDate = new Date(new Date(a.at).getTime() + 60 * 60 * 1000);
     const end = icsDateTime(endDate.toISOString());
     const stamp = icsDateTime(new Date().toISOString());
+    const descBits = [
+      a.reason || "",
+      a.phone ? "Office phone: " + a.phone : "",
+      a.askNotes ? "Questions to ask:\n" + a.askNotes : "",
+      a.notes ? "Visit notes:\n" + a.notes : "",
+      a.status ? "Status: " + apptStatusLabel(a.status) : ""
+    ].filter(Boolean).join("\n\n");
     const ev =
       "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//My Doctor//EN\r\nCALSCALE:GREGORIAN\r\nBEGIN:VEVENT\r\n" +
       `UID:${a.id}@my-doctor\r\nDTSTAMP:${stamp}\r\n` +
       `DTSTART;TZID=America/Chicago:${start}\r\nDTEND;TZID=America/Chicago:${end}\r\n` +
-      `SUMMARY:${icsEscape("Appointment" + (a.doctor ? " with " + a.doctor : ""))}\r\n` +
+      `SUMMARY:${icsEscape(apptSummary(a))}\r\n` +
       `LOCATION:${icsEscape(a.location || "")}\r\n` +
-      `DESCRIPTION:${icsEscape((a.reason || "") + (a.notes ? "\n\n" + a.notes : ""))}\r\n` +
+      `DESCRIPTION:${icsEscape(descBits)}\r\n` +
       "BEGIN:VALARM\r\nTRIGGER:-PT60M\r\nACTION:DISPLAY\r\nDESCRIPTION:Appointment in 1 hour\r\nEND:VALARM\r\n" +
       "END:VEVENT\r\nEND:VCALENDAR\r\n";
-    downloadText("appointment.ics", ev);
+    const who = personNameOf(a).replace(/\W+/g, "-").toLowerCase();
+    const day = chicagoISODate(new Date(a.at));
+    downloadText((who ? "appointment-" + who + "-" : "appointment-") + day + ".ics", ev);
+  }
+  function googleCalHref(a) {
+    const start = icsDateTime(a.at);
+    const end = icsDateTime(new Date(new Date(a.at).getTime() + 60 * 60 * 1000).toISOString());
+    const details = [
+      a.reason ? "Reason: " + a.reason : "",
+      a.phone ? "Office phone: " + a.phone : "",
+      a.askNotes ? "Questions to ask:\n" + a.askNotes : "",
+      a.notes ? "Visit notes:\n" + a.notes : "",
+      a.status ? "Status: " + apptStatusLabel(a.status) : "",
+      "Saved in My Doctor. Confirm the time with the office."
+    ].filter(Boolean).join("\n\n");
+    const params = new URLSearchParams({
+      action: "TEMPLATE",
+      text: apptSummary(a),
+      dates: start + "/" + end,
+      ctz: "America/Chicago",
+      details,
+      location: a.location || ""
+    });
+    return "https://calendar.google.com/calendar/render?" + params.toString();
   }
 
   /* ---------- render helpers ---------- */
@@ -920,7 +1168,8 @@
 
     return `
       <h1>Find doctors near Frisco</h1>
-      <p class="lede">Type a doctor's name or a doctor's office, or pick a specialty and open a trusted directory. The official Texas Medicaid provider lookup (TMHP) is included in both places. These are search tools — not a list of recommended doctors.</p>
+      <p class="lede">Type a doctor's name or a doctor's office, or pick a specialty and open a trusted directory. The official Texas Medicaid provider lookup (TMHP) is included in both places. These are search tools — not a list of recommended doctors. To make an appointment, tap Make appointment on a saved doctor or a search result. This app cannot book inside the office's own system — you still confirm the time with the office.</p>
+      ${homeUpcomingBlock()}
       <section class="card" id="docSearchCard">
         <h2 style="margin-top:0">Search for a doctor or doctor's office</h2>
         <p class="hint">Type a doctor's name (for example, Dr. Patel or John Smith) or a clinic or office name (for example, Baylor Scott &amp; White). Matches in your saved list and the Frisco hospital list appear as you type. Press Search or pause typing to also look up real listings in the official U.S. provider registry.</p>
@@ -1170,7 +1419,7 @@
       </section>
       <section class="card">
         <h3>Optional browser notifications</h3>
-        <p>If you allow notifications, this app can show a system alert when a dose is due — but only while the app is open.</p>
+        <p>If you allow notifications, this app can show a system alert when a dose is due, or when an appointment is today or tomorrow — but only while the app is open.</p>
         <button type="button" id="notifyBtn" class="primary">Allow notifications</button>
         <p class="hint" id="notifyStatus"></p>
       </section>
@@ -1200,26 +1449,63 @@
     const up = [];
     const past = [];
     for (const a of state.appointments) {
-      (new Date(a.at).getTime() >= now - 60 * 60 * 1000 ? up : past).push(a);
+      const done = a.status === "completed" || a.status === "canceled";
+      const isPast = done || new Date(a.at).getTime() < now - 60 * 60 * 1000;
+      (isPast ? past : up).push(a);
     }
     up.sort((a, b) => new Date(a.at) - new Date(b.at));
     past.sort((a, b) => new Date(b.at) - new Date(a.at));
     return { up, past };
   }
 
+  function filteredAppointments(list) {
+    if (!apptFilter || apptFilter === "all") return list;
+    return list.filter((a) => a.patientId === apptFilter);
+  }
+  function patientFilterBar() {
+    const people = state.people || [];
+    const btns = [`<button type="button" class="scope-btn" data-appt-filter="all" aria-pressed="${apptFilter === "all" ? "true" : "false"}">Everyone</button>`]
+      .concat(people.map((p) => {
+        const short = (p.name || "").split(" ")[0] || p.name;
+        return `<button type="button" class="scope-btn" data-appt-filter="${esc(p.id)}" aria-pressed="${apptFilter === p.id ? "true" : "false"}">${esc(short)}</button>`;
+      }));
+    return `<div class="row scope-row appt-filter" role="group" aria-label="Filter appointments by person">${btns.join("")}</div>`;
+  }
+  function homeUpcomingBlock() {
+    const { up } = upcomingSplit();
+    const list = filteredAppointments(up);
+    return `
+      <section class="card" id="homeAppts">
+        <h2 style="margin-top:0">Upcoming appointments</h2>
+        ${patientFilterBar()}
+        ${list.length ? list.map((a) => apptCard(a, false)).join("") : `<p class="empty">${up.length ? "No upcoming appointments for that person." : "No upcoming appointments yet. Tap Make appointment on a doctor or office to get started, and choose who the visit is for."}</p>`}
+        <p><button type="button" class="icon-btn" data-go="visits">Open all appointments</button></p>
+      </section>`;
+  }
+
   function apptCard(a, past) {
     const qs = state.questions.filter((q) => q.appointmentId === a.id);
+    const who = personNameOf(a);
+    const status = apptStatusLabel(a.status);
+    const sat = isSaturdayIso(a.at);
+    const canConfirm = a.status !== "confirmed" && a.status !== "completed" && a.status !== "canceled";
     return `<article class="item">
       <div class="head"><div>
-        <h3>${esc(a.doctor || "Appointment")}</h3>
+        <h3>${esc(a.doctor || "Appointment")}${status ? ` <span class="badge ${esc(a.status)}">${esc(status)}</span>` : ""}${sat ? ` <span class="badge warn">Saturday</span>` : ""}</h3>
+        ${who ? `<div><strong>For ${esc(who)}</strong></div>` : ""}
         <div>${esc(formatWhen(a.at))}</div>
         ${a.location ? `<div>${esc(a.location)}</div>` : ""}
+        ${a.phone ? `<div><a href="${telHref(a.phone)}">${esc(a.phone)}</a></div>` : ""}
         ${a.reason ? `<div>${esc(a.reason)}</div>` : ""}
+        ${a.askNotes ? `<p style="margin:8px 0 0"><strong>Questions to ask:</strong> ${esc(a.askNotes)}</p>` : ""}
         ${a.notes ? `<p style="margin:8px 0 0"><strong>Visit notes:</strong> ${esc(a.notes)}</p>` : ""}
         ${qs.length ? `<p class="hint">Questions tagged: ${qs.map((q) => esc(q.text)).join("; ")}</p>` : ""}
+        ${sat ? `<p class="hint">This appointment is on a Saturday (Sabbath).</p>` : ""}
       </div>
       <div class="row">
         <button type="button" data-ics-appt="${esc(a.id)}">Add to calendar</button>
+        <a class="btn" href="${esc(googleCalHref(a))}" target="_blank" rel="noopener">Google Calendar</a>
+        ${canConfirm ? `<button type="button" data-confirm-appt="${esc(a.id)}">Mark confirmed</button>` : ""}
         <button type="button" data-edit-appt="${esc(a.id)}">Edit</button>
         <button type="button" class="danger" data-del-appt="${esc(a.id)}">Remove</button>
       </div></div>
@@ -1228,18 +1514,33 @@
 
   function renderVisits() {
     const { up, past } = upcomingSplit();
+    const upList = filteredAppointments(up);
+    const pastList = filteredAppointments(past);
     return `
       <h1>Appointments and visit notes</h1>
-      <p class="lede">Times are shown in Central Time. You can add notes after a visit and save the appointment to your calendar.</p>
+      <p class="lede">Times are shown in Central Time. Start by choosing who the appointment is for — you, your son David, or anyone else you add. You can add notes after a visit and save the appointment to your calendar. This app cannot book inside the office's own system; you still confirm the time with the office.</p>
+      <h2>Upcoming appointments</h2>
+      ${patientFilterBar()}
+      ${upList.length ? upList.map((a) => apptCard(a, false)).join("") : `<p class="empty">${up.length ? "No upcoming appointments for that person." : "No upcoming appointments yet."}</p>`}
       <section class="card" id="apptFormCard">
         <h3 id="apptFormTitle">Add an appointment</h3>
         <form id="apptForm">
           <input type="hidden" id="apptId">
+          ${field("Who is this appointment for?", `<select id="apptPerson">${personSelectOptions("")}</select>`, "Choose yourself, David, or another person. Nothing is pre-selected.")}
           ${field("Doctor or clinic", `<input id="apptDoc" required maxlength="120" list="docNames" placeholder="Name">`)}
           <datalist id="docNames">${state.doctors.map((d) => `<option value="${esc(d.name)}">`).join("")}</datalist>
+          ${field("Office address", `<input id="apptLoc" maxlength="200" placeholder="Clinic or hospital, optional">`)}
+          ${field("Office phone", `<input id="apptPhone" maxlength="30" inputmode="tel" autocomplete="off" placeholder="Optional">`)}
           ${field("Date and time (Central)", `<input id="apptWhen" type="datetime-local" required>`)}
-          ${field("Location", `<input id="apptLoc" maxlength="200" placeholder="Clinic or hospital, optional">`)}
+          <div id="apptSatWarn"></div>
           ${field("Reason", `<input id="apptReason" maxlength="200" placeholder="Optional">`)}
+          ${field("Status", `<select id="apptStatus">
+            <option value="requested">Requested</option>
+            <option value="confirmed">Confirmed</option>
+            <option value="completed">Completed</option>
+            <option value="canceled">Canceled</option>
+          </select>`)}
+          ${field("Questions to ask", `<textarea id="apptAsk" maxlength="2000" placeholder="Things you want to remember to ask at this visit"></textarea>`)}
           ${field("Visit notes", `<textarea id="apptNotes" maxlength="2000" placeholder="What you talked about, next steps, and so on"></textarea>`)}
           <div class="row">
             <button type="submit" class="primary" id="apptSaveBtn">Save appointment</button>
@@ -1247,11 +1548,49 @@
           </div>
         </form>
       </section>
-      <h2>Upcoming</h2>
-      ${up.length ? up.map((a) => apptCard(a, false)).join("") : `<p class="empty">No upcoming appointments yet.</p>`}
+      ${renderFamilyCard()}
+      <section class="card">
+        <h3>Appointment reminders</h3>
+        <p>This app can show a banner for appointments today or tomorrow, and an optional browser notification — but only while the app is open.</p>
+        <button type="button" id="notifyBtn" class="primary">Allow notifications</button>
+        <p class="hint" id="notifyStatus"></p>
+      </section>
       <h2>Past</h2>
-      ${past.length ? past.map((a) => apptCard(a, true)).join("") : `<p class="empty">No past appointments yet.</p>`}
+      ${pastList.length ? pastList.map((a) => apptCard(a, true)).join("") : `<p class="empty">${past.length ? "No past appointments for that person." : "No past appointments yet."}</p>`}
     `;
+  }
+
+  function renderFamilyCard() {
+    const rows = (state.people || []).map((p) => `
+      <article class="item">
+        <div class="head"><div>
+          <h3>${esc(p.name)}</h3>
+          <div>${esc(relationshipLabel(p.relationship))}${p.age !== "" && p.age != null ? " · age " + esc(p.age) : ""}</div>
+        </div>
+        <div class="row">
+          <button type="button" data-edit-person="${esc(p.id)}">Edit</button>
+          <button type="button" class="danger" data-del-person="${esc(p.id)}">Remove</button>
+        </div></div>
+      </article>`).join("") || `<p class="empty">No people yet. Add yourself or a family member to tag appointments.</p>`;
+    return `
+      <section class="card" id="familyCard">
+        <h2 style="margin-top:0">Family members</h2>
+        <p class="hint">Phillip and David are listed to start with. Add anyone else, such as your wife Nadine. Only a name, relationship, and age are stored — no Social Security number, date of birth, or insurance member ID.</p>
+        <div class="people-list">${rows}</div>
+        <form id="personForm">
+          <input type="hidden" id="personId">
+          <h3 id="personFormTitle">Add a person</h3>
+          <div class="grid grid-2">
+            <div>${field("Name", `<input id="personName" required maxlength="80" autocomplete="off" placeholder="Full name">`)}</div>
+            <div>${field("Relationship", `<select id="personRel">${relSelectOptions("other")}</select>`)}</div>
+          </div>
+          ${field("Age (optional)", `<input id="personAge" type="number" inputmode="numeric" min="0" max="120" step="1" placeholder="Years, not a date of birth">`, "Age only — do not enter a date of birth.")}
+          <div class="row">
+            <button type="submit" class="primary" id="personSaveBtn">Add person</button>
+            <button type="button" id="personCancel" class="hidden">Cancel edit</button>
+          </div>
+        </form>
+      </section>`;
   }
 
 
@@ -1568,7 +1907,7 @@
         <ul>
           <li>All of your entries stay on this device (in this browser). There is no account and no server copy.</li>
           <li>This app never asks for a Social Security number, Medicaid or insurance member ID, card or bank number, or a password. Please do not type those in the notes fields.</li>
-          <li>This app is not medical advice and is not an emergency service. It cannot call your doctor for you.</li>
+          <li>This app is not medical advice and is not an emergency service. It can help you call, look up online booking, and write a request message, but it cannot book an appointment inside a doctor's office system. You still confirm the time with the office.</li>
           <li>If you think you are having a medical emergency, call <a href="tel:911">911</a>.</li>
         </ul>
       </section>
@@ -1592,7 +1931,7 @@
       <h2>Medicines</h2>
       ${state.meds.length ? `<ul>${state.meds.map((m) => `<li><strong>${esc(m.name)}</strong>${m.dose ? " · " + esc(m.dose) : ""}${m.times && m.times.length ? " · " + m.times.map(fmtTime).join(", ") : ""}${m.purpose ? " · " + esc(m.purpose) : ""}${m.refill ? " · refill " + esc(formatDate(m.refill)) : ""}</li>`).join("")}</ul>` : "<p>None saved.</p>"}
       <h2>Upcoming appointments</h2>
-      ${up.length ? `<ul>${up.map((a) => `<li><strong>${esc(formatWhen(a.at))}</strong> · ${esc(a.doctor || "")}${a.location ? " · " + esc(a.location) : ""}${a.reason ? " · " + esc(a.reason) : ""}</li>`).join("")}</ul>` : "<p>None saved.</p>"}
+      ${up.length ? `<ul>${up.map((a) => `<li><strong>${esc(formatWhen(a.at))}</strong>${personNameOf(a) ? " · for " + esc(personNameOf(a)) : ""} · ${esc(a.doctor || "")}${a.location ? " · " + esc(a.location) : ""}${a.reason ? " · " + esc(a.reason) : ""}</li>`).join("")}</ul>` : "<p>None saved.</p>"}
       <h2>Questions to ask</h2>
       ${openQ.length ? `<ul>${openQ.map((q) => `<li>${esc(q.text)}</li>`).join("")}</ul>` : "<p>None saved.</p>"}
     `;
@@ -1618,6 +1957,8 @@
     $("moreBtn")?.classList.toggle("primary", view === "more");
     bindView();
     refreshAlerts();
+    if (booking) paintBookingModal(true);
+    else $("bookingModal")?.remove();
   }
 
   function bindView() {
@@ -1654,8 +1995,15 @@
     if (view === "visits") {
       const when = $("apptWhen");
       if (when && !when.value) when.value = defaultLocalValue();
+      updateSabbathWarning("apptWhen", "apptSatWarn");
+      when?.addEventListener("input", () => updateSabbathWarning("apptWhen", "apptSatWarn"));
+      when?.addEventListener("change", () => updateSabbathWarning("apptWhen", "apptSatWarn"));
       $("apptForm")?.addEventListener("submit", onSaveAppt);
       $("apptCancel")?.addEventListener("click", () => { clearApptForm(); });
+      $("personForm")?.addEventListener("submit", onSavePerson);
+      $("personCancel")?.addEventListener("click", () => { clearPersonForm(); });
+      updateNotifyStatus();
+      $("notifyBtn")?.addEventListener("click", enableNotify);
     }
     if (view === "ask") {
       $("askSearchForm")?.addEventListener("submit", onAskSearch);
@@ -1813,19 +2161,29 @@
 
   function clearApptForm() {
     $("apptId").value = "";
+    if ($("apptPerson")) $("apptPerson").value = "";
     $("apptDoc").value = $("apptLoc").value = $("apptReason").value = $("apptNotes").value = "";
+    if ($("apptPhone")) $("apptPhone").value = "";
+    if ($("apptAsk")) $("apptAsk").value = "";
+    if ($("apptStatus")) $("apptStatus").value = "requested";
     $("apptWhen").value = defaultLocalValue();
+    updateSabbathWarning("apptWhen", "apptSatWarn");
     $("apptFormTitle").textContent = "Add an appointment";
     $("apptSaveBtn").textContent = "Save appointment";
     $("apptCancel").classList.add("hidden");
   }
   function fillApptForm(a) {
     $("apptId").value = a.id;
+    if ($("apptPerson")) $("apptPerson").innerHTML = personSelectOptions(a.patientId || "");
     $("apptDoc").value = a.doctor || "";
     $("apptWhen").value = toLocalInput(a.at);
     $("apptLoc").value = a.location || "";
+    if ($("apptPhone")) $("apptPhone").value = a.phone || "";
     $("apptReason").value = a.reason || "";
+    if ($("apptStatus")) $("apptStatus").value = a.status || "requested";
+    if ($("apptAsk")) $("apptAsk").value = a.askNotes || "";
     $("apptNotes").value = a.notes || "";
+    updateSabbathWarning("apptWhen", "apptSatWarn");
     $("apptFormTitle").textContent = "Edit appointment";
     $("apptSaveBtn").textContent = "Save changes";
     $("apptCancel").classList.remove("hidden");
@@ -1833,16 +2191,61 @@
   }
   function onSaveAppt(e) {
     e.preventDefault();
-    const rec = {
+    const existing = state.appointments.find((x) => x.id === $("apptId").value) || {};
+    const personId = $("apptPerson") ? $("apptPerson").value : (existing.patientId || "");
+    const person = personById(personId);
+    const rec = Object.assign({}, existing, {
       id: $("apptId").value || uid(),
       doctor: $("apptDoc").value.trim(),
       at: fromLocalInput($("apptWhen").value),
       location: $("apptLoc").value.trim(),
+      phone: $("apptPhone") ? $("apptPhone").value.trim() : (existing.phone || ""),
       reason: $("apptReason").value.trim(),
-      notes: $("apptNotes").value.trim()
-    };
+      notes: $("apptNotes").value.trim(),
+      askNotes: $("apptAsk") ? $("apptAsk").value.trim() : (existing.askNotes || ""),
+      status: $("apptStatus") ? $("apptStatus").value : (existing.status || "requested"),
+      patientId: personId,
+      patientName: person ? person.name : ""
+    });
     const i = state.appointments.findIndex((a) => a.id === rec.id);
     if (i >= 0) state.appointments[i] = rec; else state.appointments.push(rec);
+    save(); render();
+  }
+
+  function clearPersonForm() {
+    if (!$("personForm")) return;
+    $("personId").value = "";
+    $("personName").value = $("personAge").value = "";
+    $("personRel").innerHTML = relSelectOptions("other");
+    $("personFormTitle").textContent = "Add a person";
+    $("personSaveBtn").textContent = "Add person";
+    $("personCancel").classList.add("hidden");
+  }
+  function fillPersonForm(p) {
+    $("personId").value = p.id;
+    $("personName").value = p.name || "";
+    $("personRel").innerHTML = relSelectOptions(p.relationship || "other");
+    $("personAge").value = (p.age !== "" && p.age != null) ? p.age : "";
+    $("personFormTitle").textContent = "Edit person";
+    $("personSaveBtn").textContent = "Save changes";
+    $("personCancel").classList.remove("hidden");
+    $("familyCard").scrollIntoView({ behavior: "smooth" });
+  }
+  function onSavePerson(e) {
+    e.preventDefault();
+    const rec = normalizePerson({
+      id: $("personId").value || uid(),
+      name: $("personName").value,
+      relationship: $("personRel").value,
+      age: $("personAge").value
+    });
+    if (!rec) return;
+    if (!state.people) state.people = [];
+    const i = state.people.findIndex((x) => x.id === rec.id);
+    if (i >= 0) state.people[i] = rec; else state.people.push(rec);
+    state.appointments.forEach((a) => {
+      if (a.patientId === rec.id) a.patientName = rec.name;
+    });
     save(); render();
   }
 
@@ -1887,6 +2290,8 @@
         next.appointments = Array.isArray(d.appointments) ? d.appointments : [];
         next.questions = Array.isArray(d.questions) ? d.questions : [];
         next.askHistory = Array.isArray(d.askHistory) ? d.askHistory : [];
+        if (!Array.isArray(d.people)) next.people = defaultPeople();
+        else next.people = d.people.map(normalizePerson).filter(Boolean);
         next.settings = Object.assign(empty().settings, d.settings || {});
         state = migratePayerLabel(next);
         save();
@@ -1919,6 +2324,261 @@
     if (p === "granted") el.textContent = "Notifications are allowed. You will only get them while this app is open.";
     else if (p === "denied") el.textContent = "Notifications are blocked in the browser. You can still use Add to calendar.";
     else el.textContent = "Notifications are not allowed yet.";
+  }
+
+  function openBooking(doc) {
+    booking = {
+      name: doc.name || "",
+      office: doc.office || "",
+      phone: doc.phone || "",
+      address: doc.address || "",
+      city: doc.city || "",
+      state: doc.state || "",
+      specialty: doc.specialty || ""
+    };
+    bookingPersonId = "";
+    bookingFlash = "";
+    paintBookingModal(false);
+  }
+  function closeBooking() {
+    booking = null;
+    bookingPersonId = "";
+    bookingFlash = "";
+    $("bookingModal")?.remove();
+  }
+  function readBookingDraft() {
+    return {
+      reason: $("bookReason") ? $("bookReason").value : "",
+      prefs: $("bookPrefs") ? $("bookPrefs").value : "",
+      medicaid: $("bookMedicaid") ? $("bookMedicaid").checked : false,
+      when: $("bookWhen") ? $("bookWhen").value : "",
+      status: $("bookStatus") ? $("bookStatus").value : "requested",
+      notes: $("bookNotes") ? $("bookNotes").value : "",
+      ask: $("bookAsk") ? $("bookAsk").value : "",
+      addOpen: $("bookAddBox") ? !$("bookAddBox").classList.contains("hidden") : false,
+      newName: $("bookNewName") ? $("bookNewName").value : "",
+      newRel: $("bookNewRel") ? $("bookNewRel").value : "other",
+      newAge: $("bookNewAge") ? $("bookNewAge").value : "",
+      addr: $("bookAddr") ? $("bookAddr").value : (booking && booking.address) || "",
+      phone: $("bookPhone") ? $("bookPhone").value : (booking && booking.phone) || ""
+    };
+  }
+  function paintBookingModal(preserve) {
+    if (!booking) { $("bookingModal")?.remove(); return; }
+    const draft = preserve ? readBookingDraft() : {
+      reason: "", prefs: "", medicaid: false, when: "", status: "requested",
+      notes: "", ask: "", addOpen: false, newName: "", newRel: "other", newAge: "",
+      addr: booking.address || "", phone: booking.phone || ""
+    };
+    const person = personById(bookingPersonId);
+    const links = bookingLinks(booking);
+    const msg = requestMessage(person, draft.reason, draft.prefs, draft.medicaid);
+    const subject = requestSubject(person, booking.name);
+    const city = bookingCity(booking);
+    const peopleBtns = (state.people || []).map((p) =>
+      `<button type="button" data-book-person="${esc(p.id)}" aria-pressed="${p.id === bookingPersonId ? "true" : "false"}">${esc(personOptionLabel(p))}</button>`
+    ).join("");
+    const callBlock = booking.phone
+      ? `<p>Call the office to request a time. This is a regular phone call — the app does not place it for you.</p>
+         <p><a class="btn primary" href="${telHref(booking.phone)}">Call ${esc(booking.phone)}</a></p>`
+      : `<p class="hint">No office phone was listed for this name. You can look it up with the links below, then save it on the appointment.</p>`;
+    const html = `
+      <div class="modal booking-modal" id="bookingModal" role="dialog" aria-modal="true" aria-labelledby="bookingTitle">
+        <div class="sheet">
+          <div class="head" style="margin-bottom:10px">
+            <h2 id="bookingTitle">Make an appointment</h2>
+            <button type="button" id="bookingClose">Close</button>
+          </div>
+          <p class="hint">${esc(booking.name)}${booking.specialty ? " · " + esc(booking.specialty) : ""}${booking.address ? " · " + esc(booking.address) : ""}</p>
+          <p class="lede">This app cannot book the visit inside the office's own system. Use the steps below to call, look for online booking, or send a request, then save the time once the office confirms it — or save a requested time to remember it.</p>
+          ${bookingFlash ? `<p class="copy-flash" role="status">${esc(bookingFlash)}</p>` : ""}
+
+          <div class="booking-step">
+            <h3>1. Who is this appointment for?</h3>
+            <p class="hint">Choose yourself, your son David, or anyone else you have added. Nothing is pre-selected.</p>
+            <div class="person-pick">${peopleBtns || `<p class="empty">Add a person first.</p>`}
+              <button type="button" id="bookShowAdd">Add a person</button>
+            </div>
+            <div id="bookAddBox" class="${draft.addOpen ? "" : "hidden"}">
+              <form id="bookAddForm">
+                <div class="grid grid-2">
+                  <div>${field("Name", `<input id="bookNewName" required maxlength="80" autocomplete="off" placeholder="Full name" value="${esc(draft.newName)}">`)}</div>
+                  <div>${field("Relationship", `<select id="bookNewRel">${relSelectOptions(draft.newRel || "other")}</select>`)}</div>
+                </div>
+                ${field("Age (optional)", `<input id="bookNewAge" type="number" inputmode="numeric" min="0" max="120" step="1" placeholder="Years, not a date of birth" value="${esc(draft.newAge)}">`, "Name, relationship, and age only.")}
+                <button type="submit" class="primary">Save person</button>
+              </form>
+            </div>
+          </div>
+
+          <div class="booking-step">
+            <h3>2. Call the office</h3>
+            ${callBlock}
+          </div>
+
+          <div class="booking-step">
+            <h3>3. Look for online booking</h3>
+            <p>These open a search or a booking website. They do not book the appointment for you, and a listing may not offer online scheduling.</p>
+            <div class="web-lookups">
+              <a class="search-link" href="${esc(links.google)}" target="_blank" rel="noopener"><strong>Search Google for a booking page</strong><small>Looks up “${esc(booking.name)} ${esc(city)} book appointment”.</small></a>
+              <a class="search-link" href="${esc(links.zocdoc)}" target="_blank" rel="noopener"><strong>Search Zocdoc</strong><small>Opens a Zocdoc search for ${esc(booking.name)} near ${esc(city)}.</small></a>
+              <a class="search-link" href="${esc(links.healthgrades)}" target="_blank" rel="noopener"><strong>Search Healthgrades</strong><small>Opens a Healthgrades search for ${esc(booking.name)} in ${esc(city)}.</small></a>
+            </div>
+          </div>
+
+          <div class="booking-step">
+            <h3>4. Send a request message</h3>
+            <p class="hint">The wording changes with who you picked, such as “for myself,” “for my son David,” or “for my wife Nadine.” You can mention Texas Medicaid as plain text. Do not include a member ID, Social Security number, or date of birth.</p>
+            ${field("Reason for the visit", `<input id="bookReason" maxlength="200" placeholder="For example, a checkup or a follow-up" value="${esc(draft.reason)}">`)}
+            ${field("Preferred days and times", `<input id="bookPrefs" maxlength="200" placeholder="For example, weekday mornings after 9" value="${esc(draft.prefs)}">`)}
+            <label class="chk"><input type="checkbox" id="bookMedicaid" ${draft.medicaid ? "checked" : ""}> Mention that coverage is Texas Medicaid (no member ID is included)</label>
+            <div class="booking-msg" id="bookMsgPreview">${esc(msg)}</div>
+            <div class="sheet-actions">
+              <a class="btn primary" id="bookMailto" href="${esc(mailtoHref(subject, msg))}">Email this request</a>
+              <a class="btn" id="bookSms" href="${esc(smsHref(booking.phone, msg))}">Text this request</a>
+              <button type="button" id="bookCopyMsg">Copy message</button>
+            </div>
+          </div>
+
+          <div class="booking-step">
+            <h3>5. Save the appointment</h3>
+            <form id="bookSaveForm">
+              ${field("Date and time (Central)", `<input id="bookWhen" type="datetime-local" required value="${esc(draft.when)}">`)}
+              <div id="bookSatWarn"></div>
+              ${field("Office address", `<input id="bookAddr" maxlength="200" value="${esc(draft.addr || "")}">`)}
+              ${field("Office phone", `<input id="bookPhone" maxlength="30" inputmode="tel" value="${esc(draft.phone || "")}">`)}
+              ${field("Status", `<select id="bookStatus">
+                <option value="requested" ${draft.status === "requested" ? "selected" : ""}>Requested</option>
+                <option value="confirmed" ${draft.status === "confirmed" ? "selected" : ""}>Confirmed</option>
+                <option value="completed" ${draft.status === "completed" ? "selected" : ""}>Completed</option>
+                <option value="canceled" ${draft.status === "canceled" ? "selected" : ""}>Canceled</option>
+              </select>`)}
+              ${field("Questions to ask", `<textarea id="bookAsk" maxlength="2000" placeholder="Things you want to remember to ask">${esc(draft.ask)}</textarea>`)}
+              ${field("Notes", `<textarea id="bookNotes" maxlength="2000" placeholder="Optional">${esc(draft.notes)}</textarea>`)}
+              <div class="row">
+                <button type="submit" class="primary">Save appointment</button>
+                <button type="button" id="bookingClose2">Cancel</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>`;
+    const modal = $("bookingModal");
+    if (modal) modal.outerHTML = html;
+    else document.body.insertAdjacentHTML("beforeend", html);
+    bindBookingModal();
+    updateSabbathWarning("bookWhen", "bookSatWarn");
+  }
+  function refreshBookMessage() {
+    const person = personById(bookingPersonId);
+    const reason = $("bookReason") ? $("bookReason").value : "";
+    const prefs = $("bookPrefs") ? $("bookPrefs").value : "";
+    const medicaid = $("bookMedicaid") ? $("bookMedicaid").checked : false;
+    const msg = requestMessage(person, reason, prefs, medicaid);
+    const subject = requestSubject(person, booking && booking.name);
+    if ($("bookMsgPreview")) $("bookMsgPreview").textContent = msg;
+    if ($("bookMailto")) $("bookMailto").href = mailtoHref(subject, msg);
+    if ($("bookSms")) $("bookSms").href = smsHref(booking && booking.phone, msg);
+  }
+  function bindBookingModal() {
+    $("bookingClose")?.addEventListener("click", closeBooking);
+    $("bookingClose2")?.addEventListener("click", closeBooking);
+    $("bookingModal")?.addEventListener("click", (e) => {
+      if (e.target.id === "bookingModal") closeBooking();
+    });
+    $("bookShowAdd")?.addEventListener("click", () => {
+      $("bookAddBox")?.classList.remove("hidden");
+      $("bookNewName")?.focus();
+    });
+    $("bookAddForm")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const rec = normalizePerson({
+        id: uid(),
+        name: $("bookNewName").value,
+        relationship: $("bookNewRel").value,
+        age: $("bookNewAge").value
+      });
+      if (!rec) return;
+      if (!state.people) state.people = [];
+      state.people.push(rec);
+      bookingPersonId = rec.id;
+      save();
+      bookingFlash = "Added " + rec.name + ".";
+      paintBookingModal(true);
+    });
+    document.querySelectorAll("[data-book-person]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        bookingPersonId = btn.getAttribute("data-book-person") || "";
+        bookingFlash = "";
+        document.querySelectorAll("[data-book-person]").forEach((b) => {
+          b.setAttribute("aria-pressed", b.getAttribute("data-book-person") === bookingPersonId ? "true" : "false");
+        });
+        refreshBookMessage();
+      });
+    });
+    ["bookReason", "bookPrefs"].forEach((id) => {
+      $(id)?.addEventListener("input", refreshBookMessage);
+    });
+    $("bookMedicaid")?.addEventListener("change", refreshBookMessage);
+    $("bookWhen")?.addEventListener("input", () => updateSabbathWarning("bookWhen", "bookSatWarn"));
+    $("bookWhen")?.addEventListener("change", () => updateSabbathWarning("bookWhen", "bookSatWarn"));
+    $("bookCopyMsg")?.addEventListener("click", async () => {
+      const text = $("bookMsgPreview") ? $("bookMsgPreview").textContent : "";
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(text);
+        else {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+        }
+        bookingFlash = "Message copied.";
+        const box = $("bookingModal");
+        if (box) {
+          let flash = box.querySelector(".copy-flash");
+          if (!flash) {
+            flash = document.createElement("p");
+            flash.className = "copy-flash";
+            flash.setAttribute("role", "status");
+            $("bookingTitle")?.insertAdjacentElement("afterend", flash);
+          }
+          flash.textContent = bookingFlash;
+        }
+      } catch (_) {
+        alert(text);
+      }
+    });
+    $("bookSaveForm")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const person = personById(bookingPersonId);
+      if (!person) {
+        alert("Please choose who this appointment is for first.");
+        return;
+      }
+      if (!$("bookWhen").value) {
+        alert("Please enter a date and time to save.");
+        return;
+      }
+      const rec = {
+        id: uid(),
+        doctor: booking.name,
+        at: fromLocalInput($("bookWhen").value),
+        location: $("bookAddr").value.trim(),
+        phone: $("bookPhone").value.trim(),
+        reason: $("bookReason").value.trim(),
+        notes: $("bookNotes").value.trim(),
+        askNotes: $("bookAsk").value.trim(),
+        status: $("bookStatus").value || "requested",
+        patientId: person.id,
+        patientName: person.name
+      };
+      state.appointments.push(rec);
+      save();
+      closeBooking();
+      render();
+    });
   }
 
   document.addEventListener("click", (e) => {
@@ -2003,10 +2663,63 @@
       toggleTaken(take.getAttribute("data-take"), take.getAttribute("data-time"), take.checked);
       return;
     }
+    const bookDoc = e.target.closest("[data-book-doc]");
+    if (bookDoc) {
+      const d = state.doctors.find((x) => x.id === bookDoc.getAttribute("data-book-doc"));
+      if (d) openBooking(d);
+      return;
+    }
+    const bookReg = e.target.closest("[data-book-reg]");
+    if (bookReg) {
+      const rec = registryResults.find((r) => r.key === bookReg.getAttribute("data-book-reg"));
+      if (rec) openBooking(rec);
+      return;
+    }
+    const bookHosp = e.target.closest("[data-book-hosp]");
+    if (bookHosp) {
+      const h = HOSPITALS.find((x) => x.name === bookHosp.getAttribute("data-book-hosp"));
+      if (h) openBooking({ name: h.name, office: h.name, phone: h.phone, address: h.address, city: "Frisco", state: "TX" });
+      return;
+    }
+    const filt = e.target.closest("[data-appt-filter]");
+    if (filt) {
+      apptFilter = filt.getAttribute("data-appt-filter") || "all";
+      render();
+      return;
+    }
+    const ca = e.target.closest("[data-confirm-appt]");
+    if (ca) {
+      const a = state.appointments.find((x) => x.id === ca.getAttribute("data-confirm-appt"));
+      if (a) { a.status = "confirmed"; save(); render(); }
+      return;
+    }
+    const ep = e.target.closest("[data-edit-person]");
+    if (ep) {
+      const person = personById(ep.getAttribute("data-edit-person"));
+      if (person) {
+        if (view !== "visits") { view = "visits"; render(); }
+        fillPersonForm(person);
+      }
+      return;
+    }
+    const dp = e.target.closest("[data-del-person]");
+    if (dp) {
+      if (confirm("Remove this person from the family list? Existing appointments keep the name already saved on them.")) {
+        const pid = dp.getAttribute("data-del-person");
+        state.people = state.people.filter((x) => x.id !== pid);
+        if (bookingPersonId === pid) bookingPersonId = "";
+        save(); render();
+      }
+      return;
+    }
+
     const ea = e.target.closest("[data-edit-appt]");
     if (ea) {
       const a = state.appointments.find((x) => x.id === ea.getAttribute("data-edit-appt"));
-      if (a) fillApptForm(a);
+      if (a) {
+        if (view !== "visits") { view = "visits"; render(); }
+        fillApptForm(a);
+      }
       return;
     }
     const da = e.target.closest("[data-del-appt]");

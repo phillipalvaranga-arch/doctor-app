@@ -291,3 +291,35 @@ html[data-theme="dark"] .npi-card .kind-badge { color: var(--acc); }
 @media print {
   .app-version, .upd-bar, #docSearchCard { display: none !important; }
 }
+.doctor-card .actions, .hospital .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.doctor-card .actions a,
+.doctor-card .actions button,
+.hospital .actions a,
+.hospital .actions button { min-height: 44px; }
+.badge.requested { background: var(--warn-bg); color: var(--warn); }
+.badge.confirmed { background: var(--ok-bg); color: var(--ok); }
+.badge.completed { background: var(--bg-2); color: var(--mut); }
+.badge.canceled { background: var(--stage2-bg); color: var(--stage2); text-decoration: line-through; }
+.person-pick { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
+.person-pick button { font-weight: 650; }
+.person-pick button[aria-pressed="true"] {
+  background: var(--acc); border-color: var(--acc); color: #fff; font-weight: 700;
+}
+html[data-theme="dark"] .person-pick button[aria-pressed="true"] { color: #083734; }
+.booking-modal .sheet { width: min(640px, 100%); }
+.booking-modal h2 { margin-top: 0; }
+.booking-step { margin: 0 0 18px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.booking-step:last-of-type { border-bottom: 0; margin-bottom: 0; padding-bottom: 0; }
+.booking-step h3 { margin: 0 0 8px; }
+.booking-msg {
+  white-space: pre-wrap; background: var(--bg-2); border-radius: 12px;
+  padding: 12px 14px; font-size: 0.98rem; margin: 0 0 12px;
+}
+.sheet-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+#bookingModal { z-index: 30; }
+.people-list .item { margin-bottom: 8px; }
+.sabbath-warn { margin: 0 0 12px; }
+.filter-note { margin: 0 0 10px; }
+@media print {
+  .booking-modal, #homeAppts .actions, #familyCard { display: none !important; }
+}
